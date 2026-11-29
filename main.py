@@ -18,7 +18,7 @@ SUPPORT_CONTACT = "https://t.me/lebindz"
 SEPAY_API_KEY = os.environ.get("SEPAY_API_KEY", "")
 SEPAY_PREFIX = os.environ.get("SEPAY_PREFIX", "NAP").strip().upper() or "NAP"
 
-# Thông tin tài khoản ngân hàng tạo QR SePay / VietQR
+# Thông tin tài khoản ngân hàng tạo QR SePay
 BANK_ID = os.environ.get("SEPAY_BANK_ID", "VPBank")
 ACCOUNT_NO = os.environ.get("SEPAY_ACCOUNT_NO", "AGBSP4LRK4B099")
 ACCOUNT_NAME = os.environ.get("SEPAY_ACCOUNT_NAME", "LE GIA BAO")
@@ -32,8 +32,8 @@ cooldown_cache = {}
 admin_view_mode = {}
 
 
-def load_data():
-    default_data = {
+def get_default_db():
+    return {
         "users": {},
         "user_data": {},
         "sellers": {},
@@ -69,63 +69,112 @@ def load_data():
         "bot_active": True,
         "last_reset_date": datetime.datetime.now().strftime("%Y-%m-%d")
     }
+
+
+def normalize_db_schema(raw_data):
+    default_data = get_default_db()
+    if not isinstance(raw_data, dict):
+        return default_data
+
+    data = dict(raw_data)
+    for k, v in default_data.items():
+        if k not in data:
+            data[k] = v
+
+    if not isinstance(data.get("users"), dict):
+        data["users"] = {}
+    if not isinstance(data.get("user_data"), dict):
+        data["user_data"] = {}
+    if not isinstance(data.get("sellers"), dict):
+        data["sellers"] = {}
+    if not isinstance(data.get("pending_orders"), dict):
+        data["pending_orders"] = {}
+    if not isinstance(data.get("processed_orders"), list):
+        data["processed_orders"] = []
+
+    legacy_map = {"1h": "s_1h", "1d": "s_1d", "3d": "s_3d", "7d": "s_7d", "30d": "s_30d", "90d": "s_90d"}
+    for pkg, old_k in legacy_map.items():
+        if old_k in data and isinstance(data[old_k], list) and data[old_k]:
+            for item in data[old_k]:
+                if item not in data["proxy_stocks"][pkg]:
+                    data["proxy_stocks"][pkg].append(item)
+
+    if isinstance(data.get("stocks"), dict):
+        for k_pkg, items in data["stocks"].items():
+            if isinstance(items, list):
+                if k_pkg in data["proxy_stocks"]:
+                    for it in items:
+                        if it not in data["proxy_stocks"][k_pkg]:
+                            data["proxy_stocks"][k_pkg].append(it)
+                elif k_pkg in data["tipa_stocks"]:
+                    for it in items:
+                        if it not in data["tipa_stocks"][k_pkg]:
+                            data["tipa_stocks"][k_pkg].append(it)
+                elif k_pkg in data["troll_stocks"]:
+                    for it in items:
+                        if it not in data["troll_stocks"][k_pkg]:
+                            data["troll_stocks"][k_pkg].append(it)
+
+    if "prices" in data and isinstance(data["prices"], dict):
+        for pkg, val in data["prices"].items():
+            if pkg in data["proxy_prices"]:
+                data["proxy_prices"][pkg] = val
+    if "seller_prices" in data and isinstance(data["seller_prices"], dict):
+        for pkg, val in data["seller_prices"].items():
+            if pkg in data["proxy_seller_prices"]:
+                data["proxy_seller_prices"][pkg] = val
+
+    for sub_k in [
+        "proxy_stocks", "tipa_stocks", "troll_stocks",
+        "proxy_prices", "proxy_seller_prices",
+        "tipa_prices", "tipa_seller_prices",
+        "troll_prices", "troll_seller_prices", "pkg_names"
+    ]:
+        if not isinstance(data.get(sub_k), dict):
+            data[sub_k] = dict(default_data[sub_k])
+        for item_k, item_v in default_data[sub_k].items():
+            if item_k not in data[sub_k]:
+                data[sub_k][item_k] = item_v
+
+    for st_key in ["proxy_stocks", "tipa_stocks", "troll_stocks"]:
+        for pkg_k, st_val in list(data[st_key].items()):
+            if not isinstance(st_val, list):
+                data[st_key][pkg_k] = []
+
+    if not isinstance(data.get("custom_packages"), dict):
+        data["custom_packages"] = {}
+    else:
+        cleaned_custom = {}
+        for cid, c_info in data["custom_packages"].items():
+            if not isinstance(c_info, dict):
+                continue
+            item = dict(c_info)
+            item.setdefault("category", "customcat_khac")
+            item.setdefault("name", str(cid))
+            item.setdefault("price", 20000)
+            item.setdefault("seller_price", item["price"])
+            if not isinstance(item.get("stock"), list):
+                item["stock"] = []
+            cleaned_custom[str(cid)] = item
+        data["custom_packages"] = cleaned_custom
+
+    data["total_rev"] = int(data.get("total_rev") or 0)
+    data["today_rev"] = int(data.get("today_rev") or 0)
+    data["bot_active"] = bool(data.get("bot_active", True))
+    if not data.get("last_reset_date"):
+        data["last_reset_date"] = datetime.datetime.now().strftime("%Y-%m-%d")
+
+    return data
+
+
+def load_data():
     if os.path.exists(DB_FILE):
         try:
             with open(DB_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if not isinstance(data, dict):
-                    return default_data
-                for k, v in default_data.items():
-                    if k not in data:
-                        data[k] = v
-
-                legacy_map = {"1h": "s_1h", "1d": "s_1d", "3d": "s_3d", "7d": "s_7d", "30d": "s_30d", "90d": "s_90d"}
-                for pkg, old_k in legacy_map.items():
-                    if old_k in data and isinstance(data[old_k], list) and data[old_k]:
-                        for item in data[old_k]:
-                            if item not in data["proxy_stocks"][pkg]:
-                                data["proxy_stocks"][pkg].append(item)
-
-                if isinstance(data.get("stocks"), dict):
-                    for k_pkg, items in data["stocks"].items():
-                        if isinstance(items, list):
-                            if k_pkg in data["proxy_stocks"]:
-                                for it in items:
-                                    if it not in data["proxy_stocks"][k_pkg]:
-                                        data["proxy_stocks"][k_pkg].append(it)
-                            elif k_pkg in data["tipa_stocks"]:
-                                for it in items:
-                                    if it not in data["tipa_stocks"][k_pkg]:
-                                        data["tipa_stocks"][k_pkg].append(it)
-
-                if "prices" in data and isinstance(data["prices"], dict):
-                    for pkg, val in data["prices"].items():
-                        if pkg in data["proxy_prices"]:
-                            data["proxy_prices"][pkg] = val
-                if "seller_prices" in data and isinstance(data["seller_prices"], dict):
-                    for pkg, val in data["seller_prices"].items():
-                        if pkg in data["proxy_seller_prices"]:
-                            data["proxy_seller_prices"][pkg] = val
-
-                for sub_k in [
-                    "proxy_stocks", "tipa_stocks", "troll_stocks",
-                    "proxy_prices", "proxy_seller_prices",
-                    "tipa_prices", "tipa_seller_prices",
-                    "troll_prices", "troll_seller_prices", "pkg_names"
-                ]:
-                    if not isinstance(data.get(sub_k), dict):
-                        data[sub_k] = dict(default_data[sub_k])
-                    for item_k, item_v in default_data[sub_k].items():
-                        if item_k not in data[sub_k]:
-                            data[sub_k][item_k] = item_v
-
-                if not isinstance(data.get("custom_packages"), dict):
-                    data["custom_packages"] = {}
-
-                return data
+                return normalize_db_schema(json.load(f))
         except Exception:
             pass
-    return default_data
+    return get_default_db()
 
 
 db = load_data()
@@ -174,6 +223,34 @@ def check_daily_reset():
             if isinstance(s_info, dict):
                 s_info["daily_rev"] = 0
         db["last_reset_date"] = today_str
+
+
+def reset_today_revenue():
+    with buy_lock:
+        db["today_rev"] = 0
+        db["last_reset_date"] = datetime.datetime.now().strftime("%Y-%m-%d")
+        for s_info in db.get("sellers", {}).values():
+            if isinstance(s_info, dict):
+                s_info["daily_rev"] = 0
+        save_data()
+
+
+def format_today_revenue_report() -> str:
+    check_daily_reset()
+    lines = [
+        "📊 <b>DOANH THU HÔM NAY</b> 🎄",
+        "<blockquote>",
+        f"📅 <b>Ngày:</b> <code>{datetime.datetime.now().strftime('%d/%m/%Y')}</code>",
+        f"💵 <b>Doanh thu hôm nay:</b> <code>{int(db.get('today_rev', 0)):,}đ</code>",
+        f"📈 <b>Tổng doanh thu tích lũy:</b> <code>{int(db.get('total_rev', 0)):,}đ</code>",
+    ]
+    if db.get("sellers"):
+        lines.append("❄️ ─────────────────── ❄️")
+        for s_id, s_info in db["sellers"].items():
+            d_rev = int(s_info.get("daily_rev", 0)) if isinstance(s_info, dict) else 0
+            lines.append(f"• Seller <code>{s_id}</code>: <code>{d_rev:,}đ</code>")
+    lines.append("</blockquote>")
+    return "\n".join(lines)
 
 
 def save_data():
@@ -268,6 +345,31 @@ def verify_sepay_auth(req) -> bool:
     return bool(token) and hmac.compare_digest(token, SEPAY_API_KEY)
 
 
+def notify_admins_deposit(tid: int, amt: int, b_after: int, source_label: str):
+    now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    admin_msg = (
+        f"🔔 <b>THÔNG BÁO NẠP TIỀN MỚI ({source_label.upper()})</b> 🎄\n"
+        f"<blockquote>"
+        f"👤 <b>User ID:</b> <code>{tid}</code>\n"
+        f"💵 <b>Số tiền nạp:</b> <code>+{amt:,}đ</code>\n"
+        f"💎 <b>Số dư mới của user:</b> <code>{b_after:,}đ</code>\n"
+        f"📅 <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
+        f"⏰ <b>Thời gian:</b> <code>{now_str}</code>"
+        f"</blockquote>"
+    )
+    recipients = set(admin_list)
+    recipients.add(ADMIN_ID)
+    for adm_id in recipients:
+        try:
+            httpx.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={"chat_id": int(adm_id), "text": admin_msg, "parse_mode": "HTML"},
+                timeout=10
+            )
+        except Exception:
+            pass
+
+
 def credit_user_balance(tid: int, amt: int, source_label: str = "SePay"):
     if amt <= 0:
         return None
@@ -309,6 +411,8 @@ def credit_user_balance(tid: int, amt: int, source_label: str = "SePay"):
         )
     except Exception:
         pass
+
+    notify_admins_deposit(tid, amt, b_after, source_label)
     return b_after
 
 
@@ -569,6 +673,24 @@ async def show_custom_cat_shop(query, uid, cat_code):
     await safe_send_or_edit(query, text, InlineKeyboardMarkup(rows))
 
 
+async def show_pkg_qty_menu(query, uid, category, pkg):
+    kho, price, label = get_category_stock_and_price(category, pkg, uid)
+    if category == "custom":
+        cat_of_pkg = db.get("custom_packages", {}).get(pkg, {}).get("category", "")
+        back_cb = {'proxy': 'shop_cat_proxy', 'tipa': 'shop_cat_tipa', 'troll': 'shop_cat_troll'}.get(
+            cat_of_pkg, f'shop_customcat_{cat_of_pkg}' if cat_of_pkg.startswith('customcat_') else 'menu_shop'
+        )
+    else:
+        back_cb = {'proxy': 'shop_cat_proxy', 'tipa': 'shop_cat_tipa'}.get(category, 'shop_cat_troll')
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Mua 1 Key", callback_data=f"buyq|{category}|{pkg}|1"), InlineKeyboardButton("Mua 5 Key", callback_data=f"buyq|{category}|{pkg}|5")],
+        [InlineKeyboardButton("✏️ Nhập Số Lượng", callback_data=f"buyqcustom|{category}|{pkg}")],
+        [InlineKeyboardButton("◀️ Quay Lại", callback_data=back_cb)]
+    ])
+    await safe_send_or_edit(query, f"🎁 <b>{label}</b>\n<blockquote>Giá: <code>{price:,}đ</code> | Kho sẵn: <code>{len(kho)}</code></blockquote>", kb)
+
+
 async def render_deposit(query):
     uid = query.from_user.id
     u = get_u(uid)
@@ -630,6 +752,7 @@ async def render_admin_panel(query_or_update):
         f"</blockquote>"
     )
     kb = [
+        [InlineKeyboardButton("📅 Check DT Hôm Nay", callback_data='ad_check_today_rev'), InlineKeyboardButton("🗑️ Xóa DT Hôm Nay", callback_data='ad_reset_today_rev_ask')],
         [InlineKeyboardButton("➕ Thêm Gói Key", callback_data='ad_addpkg_menu'), InlineKeyboardButton("📦 Thêm Kho Key", callback_data='ad_checkkey')],
         [InlineKeyboardButton("💰 Sửa Bảng Giá", callback_data='ad_price_menu'), InlineKeyboardButton("✏️ Sửa Tên Gói", callback_data='ad_rename_menu')],
         [InlineKeyboardButton("💳 Cộng / Trừ Tiền", callback_data='ad_bal'), InlineKeyboardButton("👥 Quản Lý Seller", callback_data='ad_manageseller')],
@@ -660,7 +783,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = get_u(uid)
     data = query.data or ""
 
-    if not data.startswith("pre_qr_custom") and not data.startswith("buyqcustom_") and not data.startswith("setp") and not data.startswith("renkey_") and not data.startswith("addkey_") and data not in ("ad_broadcast", "ad_bal", "add_seller_prompt") and not data.startswith("newpkg_"):
+    if not data.startswith("pre_qr_custom") and not data.startswith("buyqcustom") and not data.startswith("setp") and not data.startswith("renkey_") and not data.startswith("addkey_") and data not in ("ad_broadcast", "ad_bal", "add_seller_prompt") and not data.startswith("newpkg_"):
         admin_state.pop(uid, None)
 
     if data == 'cancel_state':
@@ -683,6 +806,33 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await render_deposit(query)
     elif data == 'admin_panel' and is_admin(uid):
         await render_admin_panel(query)
+    elif data == 'ad_check_today_rev' and is_admin(uid):
+        await safe_send_or_edit(
+            query,
+            format_today_revenue_report(),
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🗑️ Xóa DT Hôm Nay", callback_data='ad_reset_today_rev_ask')],
+                [InlineKeyboardButton("◀️ Quay Lại Admin", callback_data='admin_panel')]
+            ])
+        )
+    elif data == 'ad_reset_today_rev_ask' and is_admin(uid):
+        check_daily_reset()
+        await safe_send_or_edit(
+            query,
+            f"⚠️ <b>XÁC NHẬN XÓA DOANH THU HÔM NAY</b>\n"
+            f"<blockquote>Doanh thu hôm nay hiện tại: <code>{int(db.get('today_rev', 0)):,}đ</code>\n"
+            f"Thao tác này sẽ đưa doanh thu hôm nay (và doanh thu ngày của Seller) về <code>0đ</code>.</blockquote>",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Xác Nhận Xóa", callback_data='ad_reset_today_rev_confirm'), InlineKeyboardButton("❌ Hủy", callback_data='ad_check_today_rev')]
+            ])
+        )
+    elif data == 'ad_reset_today_rev_confirm' and is_admin(uid):
+        reset_today_revenue()
+        await safe_send_or_edit(
+            query,
+            "✅ <b>Đã xóa doanh thu hôm nay về <code>0đ</code>!</b>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại Admin", callback_data='admin_panel')]])
+        )
     elif data == 'menu_account':
         text = (
             f"🎅 <b>TÀI KHOẢN CÁ NHÂN</b> ❄️\n"
@@ -743,33 +893,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     elif data.startswith('buy_custom_'):
         cid = data.replace('buy_custom_', '', 1)
-        kho, price, label = get_category_stock_and_price("custom", cid, uid)
-        cat_of_pkg = db.get("custom_packages", {}).get(cid, {}).get("category", "")
-        back_cb = {'proxy': 'shop_cat_proxy', 'tipa': 'shop_cat_tipa', 'troll': 'shop_cat_troll'}.get(
-            cat_of_pkg, f'shop_customcat_{cat_of_pkg}' if cat_of_pkg.startswith('customcat_') else 'menu_shop'
-        )
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Mua 1 Key", callback_data=f"buyq_custom_{cid}_1"), InlineKeyboardButton("Mua 5 Key", callback_data=f"buyq_custom_{cid}_5")],
-            [InlineKeyboardButton("✏️ Nhập Số Lượng", callback_data=f"buyqcustom_custom_{cid}")],
-            [InlineKeyboardButton("◀️ Quay Lại", callback_data=back_cb)]
-        ])
-        await safe_send_or_edit(query, f"🎁 <b>{label}</b>\n<blockquote>Giá: <code>{price:,}đ</code> | Kho sẵn: <code>{len(kho)}</code></blockquote>", kb)
+        await show_pkg_qty_menu(query, uid, "custom", cid)
     elif data.startswith('buy_proxy_') or data.startswith('buy_tipa_') or data.startswith('buy_troll_'):
         parts = data.split('_')
         category, pkg = parts[1], "_".join(parts[2:])
-        kho, price, label = get_category_stock_and_price(category, pkg, uid)
-        back_cb = {'proxy': 'shop_cat_proxy', 'tipa': 'shop_cat_tipa'}.get(category, 'shop_cat_troll')
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Mua 1 Key", callback_data=f"buyq_{category}_{pkg}_1"), InlineKeyboardButton("Mua 5 Key", callback_data=f"buyq_{category}_{pkg}_5")],
-            [InlineKeyboardButton("✏️ Nhập Số Lượng", callback_data=f"buyqcustom_{category}_{pkg}")],
-            [InlineKeyboardButton("◀️ Quay Lại", callback_data=back_cb)]
-        ])
-        await safe_send_or_edit(query, f"🎁 <b>{label}</b>\n<blockquote>Giá: <code>{price:,}đ</code> | Kho sẵn: <code>{len(kho)}</code></blockquote>", kb)
+        await show_pkg_qty_menu(query, uid, category, pkg)
+    elif data.startswith('buyqcustom|'):
+        _, category, pkg = data.split('|', 2)
+        admin_state[uid] = f"buy_custom|{category}|{pkg}"
+        await safe_send_or_edit(query, "💬 <b>Nhập số lượng cần mua:</b>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_shop')]]))
     elif data.startswith('buyqcustom_'):
         parts = data.split('_')
         category, pkg = parts[1], "_".join(parts[2:])
-        admin_state[uid] = f"buy_custom_{category}_{pkg}"
+        admin_state[uid] = f"buy_custom|{category}|{pkg}"
         await safe_send_or_edit(query, "💬 <b>Nhập số lượng cần mua:</b>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_shop')]]))
+    elif data.startswith('buyq|'):
+        _, category, pkg, qty_str = data.split('|', 3)
+        await process_purchase(query, context, uid, category, pkg, int(qty_str))
     elif data.startswith('buyq_'):
         parts = data.split('_')
         qty = int(parts[-1])
@@ -1099,12 +1239,16 @@ async def handle_document_restore(update: Update, context: ContextTypes.DEFAULT_
     if doc and doc.file_name.endswith(".json"):
         try:
             file = await context.bot.get_file(doc.file_id)
-            new_db = json.loads((await file.download_as_bytearray()).decode("utf-8"))
-            if "user_data" in new_db:
-                global db
-                db = new_db
-                save_data()
-                await update.message.reply_text("✅ <b>Khôi phục database thành công!</b>", parse_mode="HTML")
+            raw_bytes = await file.download_as_bytearray()
+            new_db = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(new_db, dict) and ("user_data" in new_db or "proxy_stocks" in new_db or "troll_stocks" in new_db):
+                with buy_lock:
+                    global db
+                    db = normalize_db_schema(new_db)
+                    save_data()
+                await update.message.reply_text("✅ <b>Khôi phục và đồng bộ database thành công!</b>", parse_mode="HTML")
+            else:
+                await update.message.reply_text("❌ File JSON không đúng cấu trúc database của bot!", parse_mode="HTML")
         except Exception as e:
             await update.message.reply_text(f"❌ Lỗi: {e}")
 
@@ -1129,17 +1273,22 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_sepay_invoice_message(context, uid, amt, query=None)
         return
 
-    if state.startswith('buy_custom_'):
+    if state.startswith('buy_custom|') or state.startswith('buy_custom_'):
         admin_state.pop(uid, None)
         try:
-            parts = state.split('_')
-            category = parts[1]
-            pkg = "_".join(parts[2:])
+            if state.startswith('buy_custom|'):
+                _, category, pkg = state.split('|', 2)
+            else:
+                parts = state.split('_')
+                category = parts[1]
+                pkg = "_".join(parts[2:])
+
             class DummyQuery:
                 def __init__(self, msg, user):
                     self.message, self.from_user = msg, user
                 async def answer(self, *a, **kw):
                     pass
+
             cleaned_qty = re.sub(r'[^\d]', '', text)
             await process_purchase(DummyQuery(update.message, update.message.from_user), context, uid, category, pkg, int(cleaned_qty))
         except Exception:
@@ -1447,7 +1596,7 @@ def main():
     app.add_handler(CommandHandler("id", lambda u, c: u.message.reply_text(f"🆔 ID: <code>{u.effective_user.id}</code>", parse_mode="HTML")))
     app.add_handler(CommandHandler("me", lambda u, c: u.message.reply_text(f"👤 Số dư: <code>{get_u(u.effective_user.id)['balance']:,}đ</code>", parse_mode="HTML")))
     app.add_handler(CommandHandler("admin", lambda u, c: render_admin_panel(u.message) if is_admin(u.effective_user.id) else None))
-    app.add_handler(CommandHandler("stats", lambda u, c: (check_daily_reset(), u.message.reply_text(f"📅 Hôm nay: {db['today_rev']:,}đ | 📊 Tổng: {db['total_rev']:,}đ")) if is_admin(u.effective_user.id) else None))
+    app.add_handler(CommandHandler("stats", lambda u, c: (check_daily_reset(), u.message.reply_text(format_today_revenue_report(), parse_mode="HTML")) if is_admin(u.effective_user.id) else None))
     app.add_handler(CommandHandler("users", lambda u, c: u.message.reply_text(f"👥 Users: {len(db['users'])}") if is_admin(u.effective_user.id) else None))
     app.add_handler(CommandHandler("thongbao", lambda u, c: admin_bits(u, c)))
     app.add_handler(CallbackQueryHandler(button_handler))
