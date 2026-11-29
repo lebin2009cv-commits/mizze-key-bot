@@ -73,16 +73,32 @@ def load_data():
         try:
             with open(DB_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+                if not isinstance(data, dict):
+                    return default_data
                 for k, v in default_data.items():
                     if k not in data:
                         data[k] = v
 
+                # Đồng bộ dữ liệu kho cũ s_1h...s_90d
                 legacy_map = {"1h": "s_1h", "1d": "s_1d", "3d": "s_3d", "7d": "s_7d", "30d": "s_30d", "90d": "s_90d"}
                 for pkg, old_k in legacy_map.items():
                     if old_k in data and isinstance(data[old_k], list) and data[old_k]:
                         for item in data[old_k]:
                             if item not in data["proxy_stocks"][pkg]:
                                 data["proxy_stocks"][pkg].append(item)
+
+                # Đồng bộ kho cũ nếu có tên 'stocks' hoặc 'keys'
+                if isinstance(data.get("stocks"), dict):
+                    for k_pkg, items in data["stocks"].items():
+                        if isinstance(items, list):
+                            if k_pkg in data["proxy_stocks"]:
+                                for it in items:
+                                    if it not in data["proxy_stocks"][k_pkg]:
+                                        data["proxy_stocks"][k_pkg].append(it)
+                            elif k_pkg in data["tipa_stocks"]:
+                                for it in items:
+                                    if it not in data["tipa_stocks"][k_pkg]:
+                                        data["tipa_stocks"][k_pkg].append(it)
 
                 if "prices" in data and isinstance(data["prices"], dict):
                     for pkg, val in data["prices"].items():
@@ -99,6 +115,8 @@ def load_data():
                     "tipa_prices", "tipa_seller_prices",
                     "troll_prices", "troll_seller_prices", "pkg_names"
                 ]:
+                    if not isinstance(data.get(sub_k), dict):
+                        data[sub_k] = dict(default_data[sub_k])
                     for item_k, item_v in default_data[sub_k].items():
                         if item_k not in data[sub_k]:
                             data[sub_k][item_k] = item_v
@@ -132,7 +150,7 @@ def get_pkg_name(key_id: str, fallback: str = "") -> str:
 def get_custom_pkgs_in_cat(category: str):
     result = []
     for cid, c_info in db.get("custom_packages", {}).items():
-        if c_info.get("category") == category:
+        if isinstance(c_info, dict) and c_info.get("category") == category:
             result.append((cid, c_info))
     return result
 
@@ -141,6 +159,8 @@ def get_standalone_custom_cats():
     cats = []
     seen = set()
     for cid, c_info in db.get("custom_packages", {}).items():
+        if not isinstance(c_info, dict):
+            continue
         cat = c_info.get("category", "")
         if cat.startswith("customcat_") and cat not in seen:
             seen.add(cat)
@@ -153,7 +173,8 @@ def check_daily_reset():
     if db.get("last_reset_date") != today_str:
         db["today_rev"] = 0
         for s_info in db["sellers"].values():
-            s_info["daily_rev"] = 0
+            if isinstance(s_info, dict):
+                s_info["daily_rev"] = 0
         db["last_reset_date"] = today_str
 
 
@@ -169,7 +190,7 @@ def save_data():
 
 def get_u(uid):
     uid_str = str(uid)
-    if uid_str not in db["user_data"]:
+    if uid_str not in db["user_data"] or not isinstance(db["user_data"][uid_str], dict):
         db["user_data"][uid_str] = {
             'balance': 0, 'total_deposit': 0, 'month_deposit': 0,
             'deposit_history': [], 'buy_history': [], 'my_keys': []
@@ -179,6 +200,8 @@ def get_u(uid):
     for key in ['month_deposit', 'deposit_history', 'buy_history', 'my_keys']:
         if key not in u:
             u[key] = 0 if key == 'month_deposit' else []
+    u.setdefault('balance', 0)
+    u.setdefault('total_deposit', 0)
     return u
 
 
@@ -194,7 +217,7 @@ def is_seller(uid):
 
 def check_spam(uid):
     now = time.time()
-    if uid in cooldown_cache and now - cooldown_cache[uid] < 0.2:
+    if uid in cooldown_cache and now - cooldown_cache[uid] < 0.05:
         return True
     if len(cooldown_cache) > 500:
         cooldown_cache.clear()
@@ -325,19 +348,19 @@ def get_category_stock_and_price(category, pkg, uid):
         label = c_info.get("name") or pkg.upper()
         return kho, price, label
     if category == "proxy":
-        kho = db["proxy_stocks"].get(pkg, [])
+        kho = db["proxy_stocks"].setdefault(pkg, [])
         price_dict = db["proxy_seller_prices"] if s_mode else db["proxy_prices"]
-        price = price_dict.get(pkg, 5000)
+        price = int(price_dict.get(pkg, 5000))
         label = get_pkg_name(f"proxy_{pkg}", f"Proxy {pkg.upper()}")
     elif category == "tipa":
-        kho = db["tipa_stocks"].get(pkg, [])
+        kho = db["tipa_stocks"].setdefault(pkg, [])
         price_dict = db["tipa_seller_prices"] if s_mode else db["tipa_prices"]
-        price = price_dict.get(pkg, 80000)
+        price = int(price_dict.get(pkg, 80000))
         label = get_pkg_name(f"tipa_{pkg}", f"Tipa {pkg.upper()}")
     else:
-        kho = db["troll_stocks"].get(pkg, [])
+        kho = db["troll_stocks"].setdefault(pkg, [])
         price_dict = db["troll_seller_prices"] if s_mode else db["troll_prices"]
-        price = price_dict.get(pkg, 50000)
+        price = int(price_dict.get(pkg, 50000))
         label = get_pkg_name(f"troll_{pkg}", f"TrollMizze {pkg.upper()}")
     return kho, price, label
 
@@ -347,11 +370,11 @@ def get_stock_by_cat_pkg(category, pkg):
         c_info = db.get("custom_packages", {}).get(pkg)
         return c_info.setdefault("stock", []) if isinstance(c_info, dict) else None
     if category == "proxy":
-        return db["proxy_stocks"].get(pkg)
+        return db["proxy_stocks"].setdefault(pkg, [])
     if category == "tipa":
-        return db["tipa_stocks"].get(pkg)
+        return db["tipa_stocks"].setdefault(pkg, [])
     if category == "troll":
-        return db["troll_stocks"].get(pkg)
+        return db["troll_stocks"].setdefault(pkg, [])
     return None
 
 
@@ -361,15 +384,16 @@ async def safe_send_or_edit(query_or_update, text, reply_markup=None):
             await query_or_update.message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
             return
     except Exception:
-        try:
-            if hasattr(query_or_update, 'message') and query_or_update.message:
-                await query_or_update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
-                return
-            elif hasattr(query_or_update, 'reply_text'):
-                await query_or_update.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
-                return
-        except Exception:
-            pass
+        pass
+    try:
+        if hasattr(query_or_update, 'message') and query_or_update.message:
+            await query_or_update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+            return
+        if hasattr(query_or_update, 'reply_text'):
+            await query_or_update.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+            return
+    except Exception:
+        pass
 
 
 def get_main_menu_markup(uid):
@@ -413,7 +437,7 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, is_
     text, kb = get_main_menu_markup(uid)
     if is_start and update.message:
         l_msg = await update.message.reply_text("❄️ <i>Đang tải Noel Store...</i>", parse_mode="HTML")
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.1)
         try:
             await l_msg.delete()
         except Exception:
@@ -465,16 +489,16 @@ async def show_proxy_shop(query, uid):
     n_cat = get_pkg_name("category_proxy", "Proxy")
     rows = [
         [
-            InlineKeyboardButton(f"❄️ 1H: {p['1h']:,}đ [{len(s['1h'])}]", callback_data='buy_proxy_1h'),
-            InlineKeyboardButton(f"🎄 1D: {p['1d']:,}đ [{len(s['1d'])}]", callback_data='buy_proxy_1d')
+            InlineKeyboardButton(f"❄️ 1H: {p.get('1h', 5000):,}đ [{len(s.get('1h', []))}]", callback_data='buy_proxy_1h'),
+            InlineKeyboardButton(f"🎄 1D: {p.get('1d', 20000):,}đ [{len(s.get('1d', []))}]", callback_data='buy_proxy_1d')
         ],
         [
-            InlineKeyboardButton(f"🎁 3D: {p['3d']:,}đ [{len(s['3d'])}]", callback_data='buy_proxy_3d'),
-            InlineKeyboardButton(f"🔔 7D: {p['7d']:,}đ [{len(s['7d'])}]", callback_data='buy_proxy_7d')
+            InlineKeyboardButton(f"🎁 3D: {p.get('3d', 12000):,}đ [{len(s.get('3d', []))}]", callback_data='buy_proxy_3d'),
+            InlineKeyboardButton(f"🔔 7D: {p.get('7d', 70000):,}đ [{len(s.get('7d', []))}]", callback_data='buy_proxy_7d')
         ],
         [
-            InlineKeyboardButton(f"🎅 30D: {p['30d']:,}đ [{len(s['30d'])}]", callback_data='buy_proxy_30d'),
-            InlineKeyboardButton(f"✨ 90D: {p['90d']:,}đ [{len(s['90d'])}]", callback_data='buy_proxy_90d')
+            InlineKeyboardButton(f"🎅 30D: {p.get('30d', 150000):,}đ [{len(s.get('30d', []))}]", callback_data='buy_proxy_30d'),
+            InlineKeyboardButton(f"✨ 90D: {p.get('90d', 350000):,}đ [{len(s.get('90d', []))}]", callback_data='buy_proxy_90d')
         ]
     ]
     extra_btns = []
@@ -501,8 +525,8 @@ async def show_tipa_shop(query, uid):
     n_cat = get_pkg_name("category_tipa", "Tipa")
     rows = [
         [
-            InlineKeyboardButton(f"🎁 7D: {p['7d']:,}đ [{len(s['7d'])}]", callback_data='buy_tipa_7d'),
-            InlineKeyboardButton(f"🎄 30D: {p['30d']:,}đ [{len(s['30d'])}]", callback_data='buy_tipa_30d')
+            InlineKeyboardButton(f"🎁 7D: {p.get('7d', 80000):,}đ [{len(s.get('7d', []))}]", callback_data='buy_tipa_7d'),
+            InlineKeyboardButton(f"🎄 30D: {p.get('30d', 180000):,}đ [{len(s.get('30d', []))}]", callback_data='buy_tipa_30d')
         ]
     ]
     extra_btns = []
@@ -531,8 +555,8 @@ async def show_troll_shop(query, uid):
     n_ios = get_pkg_name("troll_ios", "iOS")
     rows = [
         [
-            InlineKeyboardButton(f"🤖 {n_adr}: {p['adr']:,}đ [{len(s['adr'])}]", callback_data='buy_troll_adr'),
-            InlineKeyboardButton(f"🍎 {n_ios}: {p['ios']:,}đ [{len(s['ios'])}]", callback_data='buy_troll_ios')
+            InlineKeyboardButton(f"🤖 {n_adr}: {p.get('adr', 50000):,}đ [{len(s.get('adr', []))}]", callback_data='buy_troll_adr'),
+            InlineKeyboardButton(f"🍎 {n_ios}: {p.get('ios', 70000):,}đ [{len(s.get('ios', []))}]", callback_data='buy_troll_ios')
         ]
     ]
     extra_btns = []
@@ -651,26 +675,33 @@ async def send_payos_invoice_message(context, uid: int, amount: int, query=None)
     else:
         err_msg = f"❌ Không tạo được đơn payOS ({order.get('error')}). Vui lòng thử lại sau hoặc liên hệ Admin!"
         if query:
-            await query.answer(err_msg, show_alert=True)
+            try:
+                await query.answer(err_msg, show_alert=True)
+            except Exception:
+                pass
         else:
             await context.bot.send_message(chat_id=uid, text=err_msg)
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    uid = query.from_user.id
-    if check_spam(uid):
-        try:
-            await query.answer("⚠️ Thao tác quá nhanh!", show_alert=True)
-        except Exception:
-            pass
+    if not query or not query.from_user:
         return
+    uid = query.from_user.id
     try:
         await query.answer()
     except Exception:
         pass
+    if check_spam(uid):
+        return
 
-    u, data = get_u(uid), query.data
+    db["users"][str(uid)] = True
+    u = get_u(uid)
+    data = query.data or ""
+
+    # Khi bấm nút điều hướng, thoát trạng thái chờ nhập dở để tránh kẹt
+    if not data.startswith("pre_qr_custom") and not data.startswith("buyqcustom_") and not data.startswith("setp") and not data.startswith("renkey_") and not data.startswith("addkey_") and data not in ("ad_broadcast", "ad_bal", "add_seller_prompt") and not data.startswith("newpkg_"):
+        admin_state.pop(uid, None)
 
     if data == 'cancel_state':
         admin_state.pop(uid, None)
@@ -709,23 +740,24 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb_keys = []
         if u['my_keys']:
             for idx, item in enumerate(reversed(u['my_keys'][-15:]), 1):
-                kb_keys.append([InlineKeyboardButton(f"🔑 Lấy Key Cũ [{idx}] {item[:22]}...", callback_data=f"getkey_{idx}")])
+                kb_keys.append([InlineKeyboardButton(f"🔑 Lấy Key Cũ [{idx}] {str(item)[:22]}...", callback_data=f"getkey_{idx}")])
             keys_block = f"<i>Bạn đã sở hữu tổng cộng <b>{len(u['my_keys'])}</b> key. Bấm vào nút bên dưới để trích xuất:</i>"
         else:
             keys_block = "<i>Bạn chưa có lịch sử mua key nào.</i>"
         kb_keys.append([InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
         await safe_send_or_edit(query, f"🔑 <b>KHO KEY CỦA BẠN</b>\n<blockquote>{keys_block}</blockquote>", InlineKeyboardMarkup(kb_keys))
     elif data.startswith('getkey_'):
-        idx = int(data.split('_')[1]) - 1
-        rev_keys = list(reversed(u['my_keys'][-15:]))
-        if 0 <= idx < len(rev_keys):
-            await context.bot.send_message(
-                chat_id=uid,
-                text=f"🔑 <b>TRÍCH XUẤT KEY CŨ:</b>\n<blockquote><code>{rev_keys[idx]}</code></blockquote>\n<i>(Chạm vào đoạn mã trên để sao chép)</i>",
-                parse_mode="HTML"
-            )
-        else:
-            await query.answer("❌ Key không tồn tại!", show_alert=True)
+        try:
+            idx = int(data.split('_')[1]) - 1
+            rev_keys = list(reversed(u['my_keys'][-15:]))
+            if 0 <= idx < len(rev_keys):
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=f"🔑 <b>TRÍCH XUẤT KEY CŨ:</b>\n<blockquote><code>{rev_keys[idx]}</code></blockquote>\n<i>(Chạm vào đoạn mã trên để sao chép)</i>",
+                    parse_mode="HTML"
+                )
+        except Exception:
+            pass
     elif data == 'menu_history_hub':
         await safe_send_or_edit(
             query,
@@ -746,7 +778,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         s_info = db["sellers"].get(str(uid), {"daily_rev": 0, "target": 500000})
         await safe_send_or_edit(
             query,
-            f"🎄 <b>DOANH THU SELLER HÔM NAY</b>\n<blockquote>• Doanh thu hôm nay: <code>{s_info['daily_rev']:,}đ</code>\n• Chỉ tiêu: <code>{s_info['target']:,}đ</code></blockquote>",
+            f"🎄 <b>DOANH THU SELLER HÔM NAY</b>\n<blockquote>• Doanh thu hôm nay: <code>{s_info.get('daily_rev', 0):,}đ</code>\n• Chỉ tiêu: <code>{s_info.get('target', 500000):,}đ</code></blockquote>",
             InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='back_menu')]])
         )
     elif data.startswith('buy_custom_'):
@@ -764,7 +796,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_send_or_edit(query, f"🎁 <b>{label}</b>\n<blockquote>Giá: <code>{price:,}đ</code> | Kho sẵn: <code>{len(kho)}</code></blockquote>", kb)
     elif data.startswith('buy_proxy_') or data.startswith('buy_tipa_') or data.startswith('buy_troll_'):
         parts = data.split('_')
-        category, pkg = parts[1], parts[2]
+        category, pkg = parts[1], "_".join(parts[2:])
         kho, price, label = get_category_stock_and_price(category, pkg, uid)
         back_cb = {'proxy': 'shop_cat_proxy', 'tipa': 'shop_cat_tipa'}.get(category, 'shop_cat_troll')
         kb = InlineKeyboardMarkup([
@@ -899,7 +931,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardMarkup([[InlineKeyboardButton("❌ Hủy", callback_data='ad_rename_menu')]])
         )
 
-    # CHỈNH GIÁ PROXY / TIPA / TROLLMIZZE / GÓI ĐÃ THÊM
+    # CHỈNH GIÁ
     elif data == 'ad_price_menu' and is_admin(uid):
         rows = [
             [InlineKeyboardButton("🎄 Giá Proxy", callback_data='price_cat_proxy'), InlineKeyboardButton("🎁 Giá Tipa", callback_data='price_cat_tipa')],
@@ -965,7 +997,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             with open(DB_FILE, "rb") as f:
                 await context.bot.send_document(chat_id=uid, document=f, filename="database_backup.json", caption="🛡️ <b>[BACKUP FILE]</b>")
-            await query.answer("Đã gửi file backup!", show_alert=True)
         except Exception:
             pass
     elif data == 'ad_restore_prompt' and is_admin(uid):
@@ -978,7 +1009,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         s_text = "👥 <b>QUẢN LÝ SELLER</b>\n<blockquote>"
         kb_seller = [[InlineKeyboardButton("➕ Thêm Seller", callback_data='add_seller_prompt')]]
         for s_id, s_info in db["sellers"].items():
-            s_text += f"• ID: <code>{s_id}</code> — Hôm nay: <b>{s_info.get('daily_rev',0):,}đ</b>\n"
+            d_rev = s_info.get('daily_rev', 0) if isinstance(s_info, dict) else 0
+            s_text += f"• ID: <code>{s_id}</code> — Hôm nay: <b>{d_rev:,}đ</b>\n"
             kb_seller.append([InlineKeyboardButton(f"❌ Xóa Seller {s_id}", callback_data=f"delsel_{s_id}")])
         if not db["sellers"]:
             s_text += "<i>Trống.</i>"
@@ -990,13 +1022,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if s_id in db["sellers"]:
             db["sellers"].pop(s_id)
             save_data()
-            await query.answer(f"✅ Đã xóa Seller {s_id}!", show_alert=True)
         await render_admin_panel(query)
     elif data == 'add_seller_prompt' and is_admin(uid):
         admin_state[uid] = 'add_seller_id'
         await safe_send_or_edit(query, "💬 Nhập: <code>[ID] [Chỉ_tiêu]</code>")
 
-    # THÊM KEY VÀO KHO (PROXY / TIPA / TROLLMIZZE / GÓI ĐÃ THÊM)
+    # THÊM KEY VÀO KHO
     elif data == 'ad_checkkey' and is_admin(uid):
         rows = [
             [InlineKeyboardButton("🎄 Kho Proxy", callback_data='stock_cat_proxy'), InlineKeyboardButton("🎁 Kho Tipa", callback_data='stock_cat_tipa')],
@@ -1028,7 +1059,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'stock_cat_troll' and is_admin(uid):
         await safe_send_or_edit(
             query,
-            "📦 Chọn kho <b>TROLLMIZZE</b>:",
+            "📦 Chọn gói kho <b>TROLLMIZZE</b>:",
             InlineKeyboardMarkup([
                 [InlineKeyboardButton("ADR", callback_data='addkey_troll_adr'), InlineKeyboardButton("iOS", callback_data='addkey_troll_ios')],
                 [InlineKeyboardButton("◀️ Quay Lại", callback_data='ad_checkkey')]
@@ -1054,16 +1085,16 @@ async def process_purchase(query, context, uid, category, pkg, qty):
         check_daily_reset()
         u, s_mode = get_u(uid), is_seller(uid)
         if qty <= 0 or qty > 100:
-            await query.answer("❌ Số lượng không hợp lệ!", show_alert=True)
+            await safe_send_or_edit(query, "❌ Số lượng không hợp lệ (1 - 100)!")
             return
 
         kho, price, label = get_category_stock_and_price(category, pkg, uid)
         total = price * qty
         if len(kho) < qty:
-            await query.answer(f"❌ Kho không đủ ({len(kho)} key)!", show_alert=True)
+            await safe_send_or_edit(query, f"❌ Kho <b>{label}</b> không đủ key (hiện còn <code>{len(kho)}</code> key)!")
             return
         if u['balance'] < total:
-            await query.answer("❌ Số dư không đủ!", show_alert=True)
+            await safe_send_or_edit(query, f"❌ Số dư không đủ! Cần <code>{total:,}đ</code>, hiện có <code>{u['balance']:,}đ</code>.")
             return
 
         u['balance'] -= total
@@ -1071,7 +1102,8 @@ async def process_purchase(query, context, uid, category, pkg, qty):
         db["total_rev"] += total
         db["today_rev"] += total
         if s_mode and not is_admin(uid):
-            db["sellers"][str(uid)]["daily_rev"] = db["sellers"][str(uid)].get("daily_rev", 0) + total
+            if isinstance(db["sellers"].get(str(uid)), dict):
+                db["sellers"][str(uid)]["daily_rev"] = db["sellers"][str(uid)].get("daily_rev", 0) + total
 
         keys_bought = [kho.pop(0) for _ in range(qty)]
         for k in keys_bought:
@@ -1118,7 +1150,8 @@ async def handle_document_restore(update: Update, context: ContextTypes.DEFAULT_
 
 
 async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid, text = update.message.from_user.id, update.message.text
+    uid, text = update.message.from_user.id, update.message.text or ""
+    db["users"][str(uid)] = True
     if uid not in admin_state:
         return
     state = admin_state[uid]
@@ -1184,7 +1217,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if target_cat in ["proxy", "tipa", "troll"]:
             stock_map = {"proxy": db["proxy_stocks"], "tipa": db["tipa_stocks"], "troll": db["troll_stocks"]}[target_cat]
             mem_map = {"proxy": db["proxy_prices"], "tipa": db["tipa_prices"], "troll": db["troll_prices"]}[target_cat]
-            sel_map = {"proxy": db["proxy_seller_prices"], "tipa": db["tipa_seller_prices"], "troll": db["tipa_seller_prices"]}[target_cat]
+            sel_map = {"proxy": db["proxy_seller_prices"], "tipa": db["tipa_seller_prices"], "troll": db["troll_seller_prices"]}[target_cat]
             if slug not in stock_map:
                 stock_map[slug] = []
             mem_map[slug] = p_mem
