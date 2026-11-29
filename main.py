@@ -1,4 +1,4 @@
-import os, logging, threading, httpx, re, time, datetime, json, asyncio, gc, hmac, hashlib
+import os, logging, threading, httpx, re, time, datetime, json, asyncio, gc, hmac
 from urllib.parse import quote
 from flask import Flask, request, jsonify
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
@@ -14,17 +14,14 @@ CHANNEL_URL = "https://t.me/mizze_store"
 ADMIN_CONTACT = "https://t.me/lebindz"
 SUPPORT_CONTACT = "https://t.me/lebindz"
 
-# Cấu hình payOS
-PAYOS_CLIENT_ID = os.environ.get("PAYOS_CLIENT_ID", "e82db565-6d86-4534-bb13-a65dbe68dce1")
-PAYOS_API_KEY = os.environ.get("PAYOS_API_KEY", "96a618bf-3540-476a-a00e-4cb4e8c35af9")
-PAYOS_CHECKSUM_KEY = os.environ.get("PAYOS_CHECKSUM_KEY", "2aced3374d5c283a7951bdf4ff1784871b544a132b99aaaccd5ad9a890996882")
-PAYOS_RETURN_URL = os.environ.get("PAYOS_RETURN_URL", CHANNEL_URL)
-PAYOS_CANCEL_URL = os.environ.get("PAYOS_CANCEL_URL", CHANNEL_URL)
+# Cấu hình SePay
+SEPAY_API_KEY = os.environ.get("SEPAY_API_KEY", "")
+SEPAY_PREFIX = os.environ.get("SEPAY_PREFIX", "NAP").strip().upper() or "NAP"
 
-# Thông tin ngân hàng tạo QR có sẵn số tiền & nội dung
-BANK_ID = "VPBank"
-ACCOUNT_NO = "AGBSP4LRK4B099"
-ACCOUNT_NAME = "LE GIA BAO"
+# Thông tin tài khoản ngân hàng tạo QR SePay / VietQR
+BANK_ID = os.environ.get("SEPAY_BANK_ID", "VPBank")
+ACCOUNT_NO = os.environ.get("SEPAY_ACCOUNT_NO", "AGBSP4LRK4B099")
+ACCOUNT_NAME = os.environ.get("SEPAY_ACCOUNT_NAME", "LE GIA BAO")
 
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 DB_FILE = "database.json"
@@ -226,99 +223,52 @@ def check_spam(uid):
     return False
 
 
-def _format_payos_value(val):
-    if val is None:
-        return ""
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, (dict, list)):
-        return json.dumps(val, separators=(",", ":"), ensure_ascii=False)
-    return str(val)
-
-
-def sign_payos_dict(payload: dict, checksum_key: str) -> str:
-    sorted_items = sorted(payload.items(), key=lambda x: x[0])
-    query_str = "&".join(f"{k}={_format_payos_value(v)}" for k, v in sorted_items)
-    return hmac.new(checksum_key.encode("utf-8"), query_str.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-def verify_payos_webhook_data(data_obj: dict, signature: str, checksum_key: str) -> bool:
-    if not isinstance(data_obj, dict) or not signature:
-        return False
-    expected = sign_payos_dict(data_obj, checksum_key)
-    return hmac.compare_digest(expected.lower(), str(signature).lower())
-
-
-def build_qr_link(bank_id: str, account_no: str, amount: int, memo: str, account_name: str) -> str:
+def build_sepay_qr_link(bank_id: str, account_no: str, amount: int, memo: str, account_name: str) -> str:
     return (
-        f"https://img.vietqr.io/image/{quote(str(bank_id))}-{quote(str(account_no))}-compact2.png"
-        f"?amount={int(amount)}&addInfo={quote(str(memo))}&accountName={quote(str(account_name))}"
+        f"https://qr.sepay.vn/img?acc={quote(str(account_no))}"
+        f"&bank={quote(str(bank_id))}"
+        f"&amount={int(amount)}"
+        f"&des={quote(str(memo))}"
+        f"&accountName={quote(str(account_name))}"
     )
 
 
-def create_payos_payment(uid: int, amount: int):
-    order_code = int(time.time() * 1000) % 9000000000 + int(uid) % 1000
-    description = f"NAP{uid}"[:25]
-    qr_url = build_qr_link(BANK_ID, ACCOUNT_NO, int(amount), description, ACCOUNT_NAME)
-
-    checkout_url = None
-    bank_id = BANK_ID
-    acc_no = ACCOUNT_NO
-    acc_name = ACCOUNT_NAME
-
-    raw_body = {
-        "orderCode": order_code,
-        "amount": int(amount),
-        "description": description,
-        "cancelUrl": PAYOS_CANCEL_URL,
-        "returnUrl": PAYOS_RETURN_URL,
-    }
-    raw_body["signature"] = sign_payos_dict(
-        {
-            "amount": raw_body["amount"],
-            "cancelUrl": raw_body["cancelUrl"],
-            "description": raw_body["description"],
-            "orderCode": raw_body["orderCode"],
-            "returnUrl": raw_body["returnUrl"],
-        },
-        PAYOS_CHECKSUM_KEY,
-    )
-    headers = {
-        "x-client-id": PAYOS_CLIENT_ID,
-        "x-api-key": PAYOS_API_KEY,
-        "Content-Type": "application/json",
-    }
-    try:
-        resp = httpx.post("https://api-merchant.payos.vn/v2/payment-requests", json=raw_body, headers=headers, timeout=8)
-        res_json = resp.json()
-        if str(res_json.get("code")) == "00" and isinstance(res_json.get("data"), dict):
-            d = res_json["data"]
-            checkout_url = d.get("checkoutUrl")
-            acc_no = d.get("accountNumber") or ACCOUNT_NO
-            acc_name = d.get("accountName") or ACCOUNT_NAME
-            bin_code = d.get("bin")
-            if bin_code and acc_no:
-                qr_url = build_qr_link(str(bin_code), str(acc_no), int(amount), description, str(acc_name))
-    except Exception:
-        pass
-
+def create_sepay_invoice(uid: int, amount: int):
+    order_code = f"SP{int(time.time() * 1000) % 9000000000}{int(uid) % 1000}"
+    memo = f"{SEPAY_PREFIX}{uid}"
+    qr_url = build_sepay_qr_link(BANK_ID, ACCOUNT_NO, int(amount), memo, ACCOUNT_NAME)
     with buy_lock:
-        db["pending_orders"][str(order_code)] = {"uid": int(uid), "amount": int(amount), "memo": description}
+        db["pending_orders"][order_code] = {"uid": int(uid), "amount": int(amount), "memo": memo}
         save_data()
-
     return {
         "order_code": order_code,
-        "description": description,
+        "memo": memo,
         "amount": int(amount),
-        "bank_id": bank_id,
-        "account_number": acc_no,
-        "account_name": acc_name,
-        "checkout_url": checkout_url,
+        "bank_id": BANK_ID,
+        "account_no": ACCOUNT_NO,
+        "account_name": ACCOUNT_NAME,
         "qr_url": qr_url,
     }
 
 
-def credit_user_balance(tid: int, amt: int, source_label: str = "payOS"):
+def verify_sepay_auth(req) -> bool:
+    if not SEPAY_API_KEY:
+        return True
+    auth_header = (req.headers.get("Authorization") or "").strip()
+    api_key_header = (req.headers.get("X-Api-Key") or req.headers.get("Api-Key") or "").strip()
+    token = ""
+    if auth_header.lower().startswith("apikey "):
+        token = auth_header[7:].strip()
+    elif auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+    elif auth_header:
+        token = auth_header
+    elif api_key_header:
+        token = api_key_header
+    return bool(token) and hmac.compare_digest(token, SEPAY_API_KEY)
+
+
+def credit_user_balance(tid: int, amt: int, source_label: str = "SePay"):
     if amt <= 0:
         return None
     with buy_lock:
@@ -630,33 +580,30 @@ async def render_deposit(query):
         [InlineKeyboardButton("✏️ Nhập Số Tiền Tự Chọn", callback_data='pre_qr_custom')],
         [InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')]
     ])
-    text = f"🎁 <b>NẠP TIỀN NOEL</b> ❄️\n<blockquote>Số dư hiện tại: <code>{u['balance']:,}đ</code>\nChọn nhanh mệnh giá nạp bên dưới:</blockquote>"
+    text = f"🎁 <b>NẠP TIỀN SEPAY</b> ❄️\n<blockquote>Số dư hiện tại: <code>{u['balance']:,}đ</code>\nChọn nhanh mệnh giá nạp bên dưới:</blockquote>"
     await safe_send_or_edit(query, text, kb_dep)
 
 
-async def send_payos_invoice_message(context, uid: int, amount: int, query=None):
-    order = create_payos_payment(uid, amount)
-    memo = order["description"]
-    qr_url = order["qr_url"]
-    checkout_url = order.get("checkout_url")
+async def send_sepay_invoice_message(context, uid: int, amount: int, query=None):
+    inv = create_sepay_invoice(uid, amount)
+    qr_url = inv["qr_url"]
     text = (
-        f"🎁 <b>HÓA ĐƠN NẠP {amount:,}Đ</b> 🎄\n"
+        f"🎁 <b>HÓA ĐƠN NẠP {inv['amount']:,}Đ (SEPAY)</b> 🎄\n"
         f"<blockquote>"
-        f"🧾 <b>Mã đơn:</b> <code>{order['order_code']}</code>\n"
-        f"🏦 <b>Ngân hàng:</b> <code>{order['bank_id']}</code>\n"
-        f"💳 <b>STK nhận:</b> <code>{order['account_number']}</code> — <b>{order['account_name']}</b>\n"
-        f"💵 <b>Số tiền:</b> <code>{amount:,}đ</code>\n"
-        f"📝 <b>Nội dung CK:</b> <code>{memo}</code>\n"
+        f"🧾 <b>Mã đơn:</b> <code>{inv['order_code']}</code>\n"
+        f"🏦 <b>Ngân hàng:</b> <code>{inv['bank_id']}</code>\n"
+        f"💳 <b>STK nhận:</b> <code>{inv['account_no']}</code>\n"
+        f"👤 <b>Chủ tài khoản:</b> <code>{inv['account_name']}</code>\n"
+        f"💵 <b>Số tiền:</b> <code>{inv['amount']:,}đ</code>\n"
+        f"📝 <b>Nội dung CK:</b> <code>{inv['memo']}</code>\n"
         f"🔗 <b>Link QR (sẵn tiền & nội dung):</b> <a href='{qr_url}'>Bấm để mở mã QR</a>\n"
-        f"❄️ <i>Quét QR hoặc chuyển đúng nội dung để tự cộng tiền!</i>"
+        f"❄️ <i>Quét QR hoặc chuyển đúng nội dung để SePay tự cộng tiền!</i>"
         f"</blockquote>"
     )
-    rows = [[InlineKeyboardButton("🔗 Mở Mã QR (Sẵn Tiền & Nội Dung)", url=qr_url)]]
-    if checkout_url:
-        rows.append([InlineKeyboardButton("🌐 Mở Cổng Thanh Toán payOS", url=checkout_url)])
-    rows.append([InlineKeyboardButton("🔄 Kiểm Tra Số Dư", callback_data='menu_account'), InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_deposit')])
-    kb = InlineKeyboardMarkup(rows)
-
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Mở Mã QR (Sẵn Tiền & Nội Dung)", url=qr_url)],
+        [InlineKeyboardButton("🔄 Kiểm Tra Số Dư", callback_data='menu_account'), InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_deposit')]
+    ])
     if query and getattr(query, "message", None):
         try:
             await query.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
@@ -835,7 +782,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             admin_state[uid] = 'waiting_deposit'
             await safe_send_or_edit(query, "💬 <b>Vui lòng nhập số tiền bạn muốn nạp (ví dụ: 50000):</b>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_deposit')]]))
             return
-        await send_payos_invoice_message(context, uid, int(sub), query=query)
+        await send_sepay_invoice_message(context, uid, int(sub), query=query)
     elif data == 'ad_switch_view' and is_admin(uid):
         admin_view_mode[uid] = 'member' if admin_view_mode.get(uid, 'seller') == 'seller' else 'seller'
         await render_admin_panel(query)
@@ -1179,7 +1126,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if amt <= 0:
             await update.message.reply_text("❌ Số tiền phải lớn hơn 0!")
             return
-        await send_payos_invoice_message(context, uid, amt, query=None)
+        await send_sepay_invoice_message(context, uid, amt, query=None)
         return
 
     if state.startswith('buy_custom_'):
@@ -1426,41 +1373,50 @@ def home():
     return "OK", 200
 
 
-@flask_app.route('/payos_webhook', methods=['POST'])
-def payos_webhook():
+@flask_app.route('/sepay_webhook', methods=['POST'])
+def sepay_webhook():
+    if not verify_sepay_auth(request):
+        return jsonify({"success": False, "message": "Unauthorized"}), 401
+
     payload = request.get_json(silent=True) or {}
-    data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    signature = payload.get("signature", "")
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "message": "Invalid JSON"}), 400
 
-    if signature and isinstance(payload.get("data"), dict):
-        if not verify_payos_webhook_data(data_obj, signature, PAYOS_CHECKSUM_KEY):
-            return jsonify({"success": False, "message": "Invalid signature"}), 400
+    transfer_type = str(payload.get("transferType") or "in").lower()
+    if transfer_type and transfer_type != "in":
+        return jsonify({"success": True}), 200
 
-    order_code = str(data_obj.get("orderCode") or payload.get("orderCode") or "")
-    amt = int(data_obj.get("amount") or payload.get("amount") or 0)
-    desc = str(data_obj.get("description") or data_obj.get("content") or payload.get("description") or "")
+    tx_id = str(payload.get("id") or payload.get("referenceCode") or "").strip()
+    amt_raw = payload.get("transferAmount") if payload.get("transferAmount") is not None else payload.get("amount", 0)
+    try:
+        amt = int(float(amt_raw))
+    except Exception:
+        amt = 0
+
+    content = " ".join([
+        str(payload.get("content") or ""),
+        str(payload.get("description") or ""),
+        str(payload.get("code") or ""),
+    ])
 
     if amt <= 0:
         return jsonify({"success": True}), 200
 
-    if order_code and order_code in db.get("processed_orders", []):
+    if tx_id and tx_id in db.get("processed_orders", []):
         return jsonify({"success": True}), 200
 
-    tid = None
-    pending = db.get("pending_orders", {}).get(order_code)
-    if pending:
-        tid = int(pending["uid"])
-    else:
-        m = re.search(r"NAP[\s\-]*(\d+)", desc, re.IGNORECASE)
-        if m:
-            tid = int(m.group(1))
+    pattern = rf"{re.escape(SEPAY_PREFIX)}[\s\-_]*(\d+)"
+    m = re.search(pattern, content, re.IGNORECASE)
+    if not m:
+        return jsonify({"success": True}), 200
 
-    if tid and amt > 0:
-        if order_code:
-            db.setdefault("processed_orders", []).append(order_code)
-            db["pending_orders"].pop(order_code, None)
-        credit_user_balance(tid, amt, source_label="payOS")
+    tid = int(m.group(1))
+    if tx_id:
+        with buy_lock:
+            db.setdefault("processed_orders", []).append(tx_id)
+            save_data()
 
+    credit_user_balance(tid, amt, source_label="SePay")
     return jsonify({"success": True}), 200
 
 
