@@ -1,4 +1,5 @@
 import os, logging, threading, httpx, re, time, datetime, json, asyncio, gc, hmac, hashlib
+from urllib.parse import quote
 from flask import Flask, request, jsonify
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
@@ -13,12 +14,14 @@ CHANNEL_URL = "https://t.me/mizze_store"
 ADMIN_CONTACT = "https://t.me/lebindz"
 SUPPORT_CONTACT = "https://t.me/lebindz"
 
+# Cấu hình payOS
 PAYOS_CLIENT_ID = os.environ.get("PAYOS_CLIENT_ID", "e82db565-6d86-4534-bb13-a65dbe68dce1")
 PAYOS_API_KEY = os.environ.get("PAYOS_API_KEY", "96a618bf-3540-476a-a00e-4cb4e8c35af9")
 PAYOS_CHECKSUM_KEY = os.environ.get("PAYOS_CHECKSUM_KEY", "2aced3374d5c283a7951bdf4ff1784871b544a132b99aaaccd5ad9a890996882")
 PAYOS_RETURN_URL = os.environ.get("PAYOS_RETURN_URL", CHANNEL_URL)
 PAYOS_CANCEL_URL = os.environ.get("PAYOS_CANCEL_URL", CHANNEL_URL)
 
+# Thông tin ngân hàng tạo QR có sẵn số tiền & nội dung
 BANK_ID = "VPBank"
 ACCOUNT_NO = "AGBSP4LRK4B099"
 ACCOUNT_NAME = "LE GIA BAO"
@@ -79,7 +82,6 @@ def load_data():
                     if k not in data:
                         data[k] = v
 
-                # Đồng bộ dữ liệu kho cũ s_1h...s_90d
                 legacy_map = {"1h": "s_1h", "1d": "s_1d", "3d": "s_3d", "7d": "s_7d", "30d": "s_30d", "90d": "s_90d"}
                 for pkg, old_k in legacy_map.items():
                     if old_k in data and isinstance(data[old_k], list) and data[old_k]:
@@ -87,7 +89,6 @@ def load_data():
                             if item not in data["proxy_stocks"][pkg]:
                                 data["proxy_stocks"][pkg].append(item)
 
-                # Đồng bộ kho cũ nếu có tên 'stocks' hoặc 'keys'
                 if isinstance(data.get("stocks"), dict):
                     for k_pkg, items in data["stocks"].items():
                         if isinstance(items, list):
@@ -248,9 +249,23 @@ def verify_payos_webhook_data(data_obj: dict, signature: str, checksum_key: str)
     return hmac.compare_digest(expected.lower(), str(signature).lower())
 
 
+def build_qr_link(bank_id: str, account_no: str, amount: int, memo: str, account_name: str) -> str:
+    return (
+        f"https://img.vietqr.io/image/{quote(str(bank_id))}-{quote(str(account_no))}-compact2.png"
+        f"?amount={int(amount)}&addInfo={quote(str(memo))}&accountName={quote(str(account_name))}"
+    )
+
+
 def create_payos_payment(uid: int, amount: int):
     order_code = int(time.time() * 1000) % 9000000000 + int(uid) % 1000
     description = f"NAP{uid}"[:25]
+    qr_url = build_qr_link(BANK_ID, ACCOUNT_NO, int(amount), description, ACCOUNT_NAME)
+
+    checkout_url = None
+    bank_id = BANK_ID
+    acc_no = ACCOUNT_NO
+    acc_name = ACCOUNT_NAME
+
     raw_body = {
         "orderCode": order_code,
         "amount": int(amount),
@@ -274,25 +289,33 @@ def create_payos_payment(uid: int, amount: int):
         "Content-Type": "application/json",
     }
     try:
-        resp = httpx.post("https://api-merchant.payos.vn/v2/payment-requests", json=raw_body, headers=headers, timeout=15)
+        resp = httpx.post("https://api-merchant.payos.vn/v2/payment-requests", json=raw_body, headers=headers, timeout=8)
         res_json = resp.json()
         if str(res_json.get("code")) == "00" and isinstance(res_json.get("data"), dict):
             d = res_json["data"]
-            with buy_lock:
-                db["pending_orders"][str(order_code)] = {"uid": int(uid), "amount": int(amount)}
-                save_data()
-            return {
-                "ok": True,
-                "order_code": order_code,
-                "description": description,
-                "checkout_url": d.get("checkoutUrl"),
-                "qr_code": d.get("qrCode"),
-                "account_number": d.get("accountNumber") or ACCOUNT_NO,
-                "account_name": d.get("accountName") or ACCOUNT_NAME,
-            }
-        return {"ok": False, "error": res_json.get("desc") or str(res_json)}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+            checkout_url = d.get("checkoutUrl")
+            acc_no = d.get("accountNumber") or ACCOUNT_NO
+            acc_name = d.get("accountName") or ACCOUNT_NAME
+            bin_code = d.get("bin")
+            if bin_code and acc_no:
+                qr_url = build_qr_link(str(bin_code), str(acc_no), int(amount), description, str(acc_name))
+    except Exception:
+        pass
+
+    with buy_lock:
+        db["pending_orders"][str(order_code)] = {"uid": int(uid), "amount": int(amount), "memo": description}
+        save_data()
+
+    return {
+        "order_code": order_code,
+        "description": description,
+        "amount": int(amount),
+        "bank_id": bank_id,
+        "account_number": acc_no,
+        "account_name": acc_name,
+        "checkout_url": checkout_url,
+        "qr_url": qr_url,
+    }
 
 
 def credit_user_balance(tid: int, amt: int, source_label: str = "payOS"):
@@ -607,8 +630,40 @@ async def render_deposit(query):
         [InlineKeyboardButton("✏️ Nhập Số Tiền Tự Chọn", callback_data='pre_qr_custom')],
         [InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')]
     ])
-    text = f"🎁 <b>NẠP TIỀN NOEL (payOS)</b> ❄️\n<blockquote>Số dư hiện tại: <code>{u['balance']:,}đ</code>\nChọn nhanh mệnh giá nạp bên dưới:</blockquote>"
+    text = f"🎁 <b>NẠP TIỀN NOEL</b> ❄️\n<blockquote>Số dư hiện tại: <code>{u['balance']:,}đ</code>\nChọn nhanh mệnh giá nạp bên dưới:</blockquote>"
     await safe_send_or_edit(query, text, kb_dep)
+
+
+async def send_payos_invoice_message(context, uid: int, amount: int, query=None):
+    order = create_payos_payment(uid, amount)
+    memo = order["description"]
+    qr_url = order["qr_url"]
+    checkout_url = order.get("checkout_url")
+    text = (
+        f"🎁 <b>HÓA ĐƠN NẠP {amount:,}Đ</b> 🎄\n"
+        f"<blockquote>"
+        f"🧾 <b>Mã đơn:</b> <code>{order['order_code']}</code>\n"
+        f"🏦 <b>Ngân hàng:</b> <code>{order['bank_id']}</code>\n"
+        f"💳 <b>STK nhận:</b> <code>{order['account_number']}</code> — <b>{order['account_name']}</b>\n"
+        f"💵 <b>Số tiền:</b> <code>{amount:,}đ</code>\n"
+        f"📝 <b>Nội dung CK:</b> <code>{memo}</code>\n"
+        f"🔗 <b>Link QR (sẵn tiền & nội dung):</b> <a href='{qr_url}'>Bấm để mở mã QR</a>\n"
+        f"❄️ <i>Quét QR hoặc chuyển đúng nội dung để tự cộng tiền!</i>"
+        f"</blockquote>"
+    )
+    rows = [[InlineKeyboardButton("🔗 Mở Mã QR (Sẵn Tiền & Nội Dung)", url=qr_url)]]
+    if checkout_url:
+        rows.append([InlineKeyboardButton("🌐 Mở Cổng Thanh Toán payOS", url=checkout_url)])
+    rows.append([InlineKeyboardButton("🔄 Kiểm Tra Số Dư", callback_data='menu_account'), InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_deposit')])
+    kb = InlineKeyboardMarkup(rows)
+
+    if query and getattr(query, "message", None):
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(chat_id=uid, text=text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
 
 async def render_admin_panel(query_or_update):
@@ -642,47 +697,6 @@ async def cmd_shop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_shop_menu(update)
 
 
-async def send_payos_invoice_message(context, uid: int, amount: int, query=None):
-    order = create_payos_payment(uid, amount)
-    if order["ok"]:
-        memo = order["description"]
-        checkout_url = order.get("checkout_url")
-        qr_code = order.get("qr_code")
-        text = (
-            f"🎁 <b>HÓA ĐƠN NẠP {amount:,}Đ (payOS)</b> 🎄\n"
-            f"<blockquote>"
-            f"🧾 <b>Mã đơn:</b> <code>{order['order_code']}</code>\n"
-            f"📝 <b>Nội dung:</b> <code>{memo}</code>\n"
-            f"🏦 <b>STK nhận:</b> <code>{order['account_number']}</code> — <b>{order['account_name']}</b>\n"
-            f"❄️ <i>Thanh toán xong hệ thống tự cộng tiền qua Webhook!</i>"
-            f"</blockquote>"
-        )
-        rows = []
-        if checkout_url:
-            rows.append([InlineKeyboardButton("🔗 Mở Cổng Thanh Toán / QR payOS", url=checkout_url)])
-        if qr_code and str(qr_code).startswith("http"):
-            rows.append([InlineKeyboardButton("🖼️ Xem Ảnh QR", url=str(qr_code))])
-        rows.append([InlineKeyboardButton("🔄 Kiểm Tra Số Dư", callback_data='menu_account'), InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_deposit')])
-        kb = InlineKeyboardMarkup(rows)
-
-        if query and getattr(query, "message", None):
-            try:
-                await query.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-                return
-            except Exception:
-                pass
-        await context.bot.send_message(chat_id=uid, text=text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-    else:
-        err_msg = f"❌ Không tạo được đơn payOS ({order.get('error')}). Vui lòng thử lại sau hoặc liên hệ Admin!"
-        if query:
-            try:
-                await query.answer(err_msg, show_alert=True)
-            except Exception:
-                pass
-        else:
-            await context.bot.send_message(chat_id=uid, text=err_msg)
-
-
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user:
@@ -699,7 +713,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = get_u(uid)
     data = query.data or ""
 
-    # Khi bấm nút điều hướng, thoát trạng thái chờ nhập dở để tránh kẹt
     if not data.startswith("pre_qr_custom") and not data.startswith("buyqcustom_") and not data.startswith("setp") and not data.startswith("renkey_") and not data.startswith("addkey_") and data not in ("ad_broadcast", "ad_bal", "add_seller_prompt") and not data.startswith("newpkg_"):
         admin_state.pop(uid, None)
 
@@ -1416,18 +1429,16 @@ def home():
 @flask_app.route('/payos_webhook', methods=['POST'])
 def payos_webhook():
     payload = request.get_json(silent=True) or {}
-    data_obj = payload.get("data")
+    data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     signature = payload.get("signature", "")
 
-    if not isinstance(data_obj, dict) or not verify_payos_webhook_data(data_obj, signature, PAYOS_CHECKSUM_KEY):
-        return jsonify({"success": False, "message": "Invalid signature"}), 400
+    if signature and isinstance(payload.get("data"), dict):
+        if not verify_payos_webhook_data(data_obj, signature, PAYOS_CHECKSUM_KEY):
+            return jsonify({"success": False, "message": "Invalid signature"}), 400
 
-    if str(payload.get("code")) != "00" and str(data_obj.get("code")) != "00":
-        return jsonify({"success": True}), 200
-
-    order_code = str(data_obj.get("orderCode", ""))
-    amt = int(data_obj.get("amount", 0) or 0)
-    desc = str(data_obj.get("description", ""))
+    order_code = str(data_obj.get("orderCode") or payload.get("orderCode") or "")
+    amt = int(data_obj.get("amount") or payload.get("amount") or 0)
+    desc = str(data_obj.get("description") or data_obj.get("content") or payload.get("description") or "")
 
     if amt <= 0:
         return jsonify({"success": True}), 200
