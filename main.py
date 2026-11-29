@@ -44,18 +44,18 @@ def get_default_db():
         "processed_orders": [],
         "proxy_stocks": {"1h": [], "1d": [], "3d": [], "7d": [], "30d": [], "90d": []},
         "tipa_stocks": {"7d": [], "30d": []},
-        "troll_stocks": {"adr": [], "ios": []},
+        "troll_stocks": {"1day": [], "7day": [], "30day": []},
         "proxy_prices": {"1h": 5000, "1d": 20000, "3d": 12000, "7d": 70000, "30d": 150000, "90d": 350000},
         "proxy_seller_prices": {"1h": 5000, "1d": 10000, "3d": 10000, "7d": 45000, "30d": 70000, "90d": 200000},
         "tipa_prices": {"7d": 80000, "30d": 180000},
         "tipa_seller_prices": {"7d": 55000, "30d": 120000},
-        "troll_prices": {"adr": 50000, "ios": 70000},
-        "troll_seller_prices": {"adr": 35000, "ios": 50000},
+        "troll_prices": {"1day": 20000, "7day": 70000, "30day": 150000},
+        "troll_seller_prices": {"1day": 10000, "7day": 35000, "30day": 80000},
         "custom_packages": {},
         "pkg_names": {
             "category_proxy": "Proxy",
             "category_tipa": "Tipa",
-            "category_troll": "TrollMizze for ADR and iOS",
+            "category_troll": "TrollMizze iOS vs ADR",
             "proxy_1h": "Proxy 1H",
             "proxy_1d": "Proxy 1D",
             "proxy_3d": "Proxy 3D",
@@ -64,8 +64,9 @@ def get_default_db():
             "proxy_90d": "Proxy 90D",
             "tipa_7d": "Tipa 7D",
             "tipa_30d": "Tipa 30D",
-            "troll_adr": "TrollMizze ADR",
-            "troll_ios": "TrollMizze iOS",
+            "troll_1day": "TrollMizze iOS vs ADR 1DAY",
+            "troll_7day": "TrollMizze iOS vs ADR 7DAY",
+            "troll_30day": "TrollMizze iOS vs ADR 30DAY",
         },
         "total_rev": 2905000,
         "today_rev": 0,
@@ -138,6 +139,10 @@ def normalize_db_schema(raw_data):
         for item_k, item_v in default_data[sub_k].items():
             if item_k not in data[sub_k]:
                 data[sub_k][item_k] = item_v
+
+    # Đồng bộ tên danh mục TrollMizze về đúng tên mới nếu đang dùng tên cũ mặc định
+    if data["pkg_names"].get("category_troll") in ("", "TrollMizze for ADR and iOS", "TrollMizze"):
+        data["pkg_names"]["category_troll"] = "TrollMizze iOS vs ADR"
 
     for st_key in ["proxy_stocks", "tipa_stocks", "troll_stocks"]:
         for pkg_k, st_val in list(data[st_key].items()):
@@ -474,10 +479,13 @@ def get_category_stock_and_price(category, pkg, uid):
         price = int(price_dict.get(pkg, 80000))
         label = get_pkg_name(f"tipa_{pkg}", f"Tipa {pkg.upper()}")
     else:
+        default_mem = {"1day": 20000, "7day": 70000, "30day": 150000}
+        default_sel = {"1day": 10000, "7day": 35000, "30day": 80000}
         kho = db["troll_stocks"].setdefault(pkg, [])
         price_dict = db["troll_seller_prices"] if s_mode else db["troll_prices"]
-        price = int(price_dict.get(pkg, 50000))
-        label = get_pkg_name(f"troll_{pkg}", f"TrollMizze {pkg.upper()}")
+        fallback_p = default_sel.get(pkg, 20000) if s_mode else default_mem.get(pkg, 20000)
+        price = int(price_dict.get(pkg, fallback_p))
+        label = get_pkg_name(f"troll_{pkg}", f"TrollMizze iOS vs ADR {pkg.upper()}")
     return kho, price, label
 
 
@@ -581,7 +589,7 @@ async def show_shop_menu(query_or_update):
     u = get_u(uid)
     n_proxy = get_pkg_name("category_proxy", "Proxy")
     n_tipa = get_pkg_name("category_tipa", "Tipa")
-    n_troll = get_pkg_name("category_troll", "TrollMizze for ADR and iOS")
+    n_troll = get_pkg_name("category_troll", "TrollMizze iOS vs ADR")
 
     rows = [
         [InlineKeyboardButton(f"🎄 {n_proxy}", callback_data='shop_cat_proxy'), InlineKeyboardButton(f"🎁 {n_tipa} (7D/30D)", callback_data='shop_cat_tipa')],
@@ -670,13 +678,18 @@ async def show_troll_shop(query, uid):
     s_mode = is_seller(uid)
     p = db["troll_seller_prices"] if s_mode else db["troll_prices"]
     s = db["troll_stocks"]
-    n_cat = get_pkg_name("category_troll", "TrollMizze for ADR and iOS")
-    n_adr = get_pkg_name("troll_adr", "Android (ADR)")
-    n_ios = get_pkg_name("troll_ios", "iOS")
+    n_cat = get_pkg_name("category_troll", "TrollMizze iOS vs ADR")
+    n_1day = get_pkg_name("troll_1day", "1DAY")
+    n_7day = get_pkg_name("troll_7day", "7DAY")
+    n_30day = get_pkg_name("troll_30day", "30DAY")
+
     rows = [
         [
-            InlineKeyboardButton(f"🎄 {n_adr}: {p.get('adr', 50000):,}đ [{len(s.get('adr', []))}]", callback_data='buy_troll_adr'),
-            InlineKeyboardButton(f"🎁 {n_ios}: {p.get('ios', 70000):,}đ [{len(s.get('ios', []))}]", callback_data='buy_troll_ios')
+            InlineKeyboardButton(f"🎄 {n_1day}: {p.get('1day', 10000 if s_mode else 20000):,}đ [{len(s.get('1day', []))}]", callback_data='buy_troll_1day'),
+            InlineKeyboardButton(f"🎁 {n_7day}: {p.get('7day', 35000 if s_mode else 70000):,}đ [{len(s.get('7day', []))}]", callback_data='buy_troll_7day'),
+        ],
+        [
+            InlineKeyboardButton(f"⭐ {n_30day}: {p.get('30day', 80000 if s_mode else 150000):,}đ [{len(s.get('30day', []))}]", callback_data='buy_troll_30day'),
         ]
     ]
     extra_btns = []
@@ -691,7 +704,7 @@ async def show_troll_shop(query, uid):
         rows.append(extra_btns)
 
     rows.append([InlineKeyboardButton("◀️ Danh Mục", callback_data='menu_shop'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
-    text = f"❄️ <b>{n_cat.upper()}</b> 🎄\n<blockquote>🎁 Số dư ví: <code>{u['balance']:,}đ</code>\n🦌 Chọn nền tảng cần mua:</blockquote>"
+    text = f"❄️ <b>{n_cat.upper()}</b> 🎄\n<blockquote>🎁 Số dư ví: <code>{u['balance']:,}đ</code>\n🦌 Chọn gói cần mua:</blockquote>"
     await safe_send_or_edit(query, text, InlineKeyboardMarkup(rows))
 
 
@@ -1018,7 +1031,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'ad_rename_menu' and is_admin(uid):
         rows = [
             [InlineKeyboardButton("Tên Danh Mục", callback_data='ren_group_cat'), InlineKeyboardButton("Tên Gói Proxy", callback_data='ren_group_proxy')],
-            [InlineKeyboardButton("Tên Gói Tipa", callback_data='ren_group_tipa'), InlineKeyboardButton("Tên TrollMizze", callback_data='ren_group_troll')],
+            [InlineKeyboardButton("Tên Gói Tipa", callback_data='ren_group_tipa'), InlineKeyboardButton("Tên TrollMizze iOS vs ADR", callback_data='ren_group_troll')],
         ]
         if db.get("custom_packages"):
             rows.append([InlineKeyboardButton("Tên Gói Đã Thêm", callback_data='ren_group_custom')])
@@ -1031,7 +1044,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardMarkup([
                 [InlineKeyboardButton(get_pkg_name("category_proxy", "Proxy"), callback_data='renkey_category_proxy')],
                 [InlineKeyboardButton(get_pkg_name("category_tipa", "Tipa"), callback_data='renkey_category_tipa')],
-                [InlineKeyboardButton(get_pkg_name("category_troll", "TrollMizze for ADR and iOS"), callback_data='renkey_category_troll')],
+                [InlineKeyboardButton(get_pkg_name("category_troll", "TrollMizze iOS vs ADR"), callback_data='renkey_category_troll')],
                 [InlineKeyboardButton("◀️ Quay Lại", callback_data='ad_rename_menu')]
             ])
         )
@@ -1057,9 +1070,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'ren_group_troll' and is_admin(uid):
         await safe_send_or_edit(
             query,
-            "✏️ Chọn gói TrollMizze cần đổi tên:",
+            "✏️ Chọn gói <b>TrollMizze iOS vs ADR</b> cần đổi tên:",
             InlineKeyboardMarkup([
-                [InlineKeyboardButton(get_pkg_name("troll_adr", "ADR"), callback_data='renkey_troll_adr'), InlineKeyboardButton(get_pkg_name("troll_ios", "iOS"), callback_data='renkey_troll_ios')],
+                [InlineKeyboardButton(get_pkg_name("troll_1day", "1DAY"), callback_data='renkey_troll_1day'), InlineKeyboardButton(get_pkg_name("troll_7day", "7DAY"), callback_data='renkey_troll_7day')],
+                [InlineKeyboardButton(get_pkg_name("troll_30day", "30DAY"), callback_data='renkey_troll_30day')],
                 [InlineKeyboardButton("◀️ Quay Lại", callback_data='ad_rename_menu')]
             ])
         )
@@ -1083,7 +1097,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'ad_price_menu' and is_admin(uid):
         rows = [
             [InlineKeyboardButton("🎄 Giá Proxy", callback_data='price_cat_proxy'), InlineKeyboardButton("🎁 Giá Tipa", callback_data='price_cat_tipa')],
-            [InlineKeyboardButton("❄️ Giá TrollMizze", callback_data='price_cat_troll')],
+            [InlineKeyboardButton("❄️ Giá TrollMizze iOS vs ADR", callback_data='price_cat_troll')],
         ]
         if db.get("custom_packages"):
             rows.append([InlineKeyboardButton("➕ Giá Gói Đã Thêm", callback_data='price_cat_custom')])
@@ -1106,9 +1120,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     elif data in ['price_cat_proxy', 'price_cat_tipa', 'price_cat_troll'] and is_admin(uid):
         cat = data.replace('price_cat_', '')
+        cat_label = get_pkg_name("category_troll", "TrollMizze iOS vs ADR") if cat == "troll" else cat.upper()
         await safe_send_or_edit(
             query,
-            f"💰 <b>BẢNG GIÁ {cat.upper()}</b> — Chọn đối tượng:",
+            f"💰 <b>BẢNG GIÁ {cat_label}</b> — Chọn đối tượng:",
             InlineKeyboardMarkup([
                 [InlineKeyboardButton("👤 Member", callback_data=f'ptype_{cat}_mem'), InlineKeyboardButton("👑 Seller", callback_data=f'ptype_{cat}_sel')],
                 [InlineKeyboardButton("◀️ Quay Lại", callback_data='ad_price_menu')]
@@ -1130,15 +1145,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]
         else:
             rows = [
-                [InlineKeyboardButton("ADR", callback_data=f'setp_troll_{role}_adr'), InlineKeyboardButton("iOS", callback_data=f'setp_troll_{role}_ios')],
+                [InlineKeyboardButton("1DAY", callback_data=f'setp_troll_{role}_1day'), InlineKeyboardButton("7DAY", callback_data=f'setp_troll_{role}_7day')],
+                [InlineKeyboardButton("30DAY", callback_data=f'setp_troll_{role}_30day')],
                 [InlineKeyboardButton("◀️ Quay Lại", callback_data='price_cat_troll')]
             ]
-        await safe_send_or_edit(query, f"🏷️ Chọn gói <b>{cat.upper()} ({role_label})</b> cần đổi giá:", InlineKeyboardMarkup(rows))
+        cat_label = get_pkg_name("category_troll", "TrollMizze iOS vs ADR") if cat == "troll" else cat.upper()
+        await safe_send_or_edit(query, f"🏷️ Chọn gói <b>{cat_label} ({role_label})</b> cần đổi giá:", InlineKeyboardMarkup(rows))
     elif data.startswith('setp_') and is_admin(uid):
         _, cat, role, pkg = data.split('_')
         admin_state[uid] = f"setprice_{cat}_{role}_{pkg}"
         role_label = "Member" if role == "mem" else "Seller"
-        await safe_send_or_edit(query, f"💬 Nhập giá mới cho <b>{cat.upper()} - {pkg.upper()} ({role_label})</b>:")
+        cat_label = get_pkg_name("category_troll", "TrollMizze iOS vs ADR") if cat == "troll" else cat.upper()
+        await safe_send_or_edit(query, f"💬 Nhập giá mới cho <b>{cat_label} - {pkg.upper()} ({role_label})</b>:")
 
     elif data == 'ad_get_backup' and is_admin(uid):
         save_data()
@@ -1179,7 +1197,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'ad_checkkey' and is_admin(uid):
         rows = [
             [InlineKeyboardButton("🎄 Kho Proxy", callback_data='stock_cat_proxy'), InlineKeyboardButton("🎁 Kho Tipa", callback_data='stock_cat_tipa')],
-            [InlineKeyboardButton("❄️ TrollMizze (ADR / iOS)", callback_data='stock_cat_troll')],
+            [InlineKeyboardButton("❄️ TrollMizze iOS vs ADR", callback_data='stock_cat_troll')],
         ]
         if db.get("custom_packages"):
             rows.append([InlineKeyboardButton("➕ Kho Gói Đã Thêm", callback_data='stock_cat_custom')])
@@ -1207,9 +1225,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'stock_cat_troll' and is_admin(uid):
         await safe_send_or_edit(
             query,
-            "📦 Chọn gói kho <b>TROLLMIZZE</b>:",
+            "📦 Chọn gói kho <b>TrollMizze iOS vs ADR</b>:",
             InlineKeyboardMarkup([
-                [InlineKeyboardButton("ADR", callback_data='addkey_troll_adr'), InlineKeyboardButton("iOS", callback_data='addkey_troll_ios')],
+                [InlineKeyboardButton("1DAY", callback_data='addkey_troll_1day'), InlineKeyboardButton("7DAY", callback_data='addkey_troll_7day')],
+                [InlineKeyboardButton("30DAY", callback_data='addkey_troll_30day')],
                 [InlineKeyboardButton("◀️ Quay Lại", callback_data='ad_checkkey')]
             ])
         )
@@ -1225,7 +1244,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pkg = "_".join(parts[2:])
         admin_state[uid] = f"addk_{cat}_{pkg}"
         back_cb = {'proxy': 'stock_cat_proxy', 'tipa': 'stock_cat_tipa', 'troll': 'stock_cat_troll'}.get(cat, 'stock_cat_custom')
-        await safe_send_or_edit(query, f"📦 Gửi danh sách key cho kho <b>{cat.upper()} {pkg.upper()}</b> (mỗi key 1 dòng):", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data=back_cb)]]))
+        cat_label = get_pkg_name("category_troll", "TrollMizze iOS vs ADR") if cat == "troll" else cat.upper()
+        await safe_send_or_edit(query, f"📦 Gửi danh sách key cho kho <b>{cat_label} {pkg.upper()}</b> (mỗi key 1 dòng):", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data=back_cb)]]))
 
 
 async def process_purchase(query, context, uid, category, pkg, qty):
@@ -1492,7 +1512,8 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target_dict[pkg] = new_val
             save_data()
             role_label = "Member" if role == "mem" else "Seller"
-            await update.message.reply_text(f"✅ Đã cập nhật giá <b>{cat.upper()} {pkg.upper()} ({role_label})</b> thành <code>{new_val:,}đ</code>! 🎄", parse_mode="HTML")
+            cat_label = get_pkg_name("category_troll", "TrollMizze iOS vs ADR") if cat == "troll" else cat.upper()
+            await update.message.reply_text(f"✅ Đã cập nhật giá <b>{cat_label} {pkg.upper()} ({role_label})</b> thành <code>{new_val:,}đ</code>! 🎄", parse_mode="HTML")
         except Exception:
             await update.message.reply_text("❌ Giá lỗi!")
         return
