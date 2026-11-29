@@ -23,6 +23,9 @@ BANK_ID = os.environ.get("SEPAY_BANK_ID", "VPBank")
 ACCOUNT_NO = os.environ.get("SEPAY_ACCOUNT_NO", "AGBSP4LRK4B099")
 ACCOUNT_NAME = os.environ.get("SEPAY_ACCOUNT_NAME", "LE GIA BAO")
 
+# Cấu hình tự động dọn RAM (giây)
+AUTO_GC_INTERVAL_SEC = int(os.environ.get("AUTO_GC_INTERVAL_SEC", 180))
+
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 DB_FILE = "database.json"
 
@@ -180,6 +183,44 @@ def load_data():
 db = load_data()
 
 
+def cleanup_ram_memory(force_save: bool = False):
+    now = time.time()
+    stale_uids = [k for k, ts in cooldown_cache.items() if now - ts > 60]
+    for k in stale_uids:
+        cooldown_cache.pop(k, None)
+    if len(cooldown_cache) > 400:
+        cooldown_cache.clear()
+
+    if len(admin_state) > 300:
+        keep_keys = list(admin_state.keys())[-100:]
+        admin_state_copy = {k: admin_state[k] for k in keep_keys}
+        admin_state.clear()
+        admin_state.update(admin_state_copy)
+
+    with buy_lock:
+        if isinstance(db.get("processed_orders"), list) and len(db["processed_orders"]) > 5000:
+            db["processed_orders"] = db["processed_orders"][-5000:]
+            force_save = True
+        if isinstance(db.get("pending_orders"), dict) and len(db["pending_orders"]) > 1000:
+            keep_p = list(db["pending_orders"].keys())[-500:]
+            db["pending_orders"] = {k: db["pending_orders"][k] for k in keep_p}
+            force_save = True
+        if force_save:
+            _write_db_unlocked()
+
+    gc.collect()
+
+
+def auto_ram_cleaner_loop():
+    while True:
+        time.sleep(max(30, AUTO_GC_INTERVAL_SEC))
+        try:
+            cleanup_ram_memory(force_save=False)
+            logging.info("🎄 [AUTO-RAM] Đã dọn bộ nhớ tạm & thu hồi RAM tự động.")
+        except Exception:
+            pass
+
+
 def slugify_pkg_code(raw_text: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", raw_text.strip().lower()).strip("_")
     return cleaned[:24]
@@ -232,32 +273,41 @@ def reset_today_revenue():
         for s_info in db.get("sellers", {}).values():
             if isinstance(s_info, dict):
                 s_info["daily_rev"] = 0
-        save_data()
+        _write_db_unlocked()
+    gc.collect()
 
 
 def format_today_revenue_report() -> str:
     check_daily_reset()
     lines = [
-        "📊 <b>DOANH THU HÔM NAY</b> 🎄",
+        "🎄 <b>DOANH THU HÔM NAY</b> ⭐",
         "<blockquote>",
-        f"📅 <b>Ngày:</b> <code>{datetime.datetime.now().strftime('%d/%m/%Y')}</code>",
-        f"💵 <b>Doanh thu hôm nay:</b> <code>{int(db.get('today_rev', 0)):,}đ</code>",
-        f"📈 <b>Tổng doanh thu tích lũy:</b> <code>{int(db.get('total_rev', 0)):,}đ</code>",
+        f"❄️ <b>Ngày:</b> <code>{datetime.datetime.now().strftime('%d/%m/%Y')}</code>",
+        f"🎁 <b>Doanh thu hôm nay:</b> <code>{int(db.get('today_rev', 0)):,}đ</code>",
+        f"🔔 <b>Tổng doanh thu tích lũy:</b> <code>{int(db.get('total_rev', 0)):,}đ</code>",
     ]
     if db.get("sellers"):
         lines.append("❄️ ─────────────────── ❄️")
         for s_id, s_info in db["sellers"].items():
             d_rev = int(s_info.get("daily_rev", 0)) if isinstance(s_info, dict) else 0
-            lines.append(f"• Seller <code>{s_id}</code>: <code>{d_rev:,}đ</code>")
+            lines.append(f"🎅 Seller <code>{s_id}</code>: <code>{d_rev:,}đ</code>")
     lines.append("</blockquote>")
     return "\n".join(lines)
 
 
-def save_data():
+def _write_db_unlocked():
     try:
         check_daily_reset()
         with open(DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(db, f, ensure_ascii=False, indent=4)
+            json.dump(db, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def save_data():
+    try:
+        with buy_lock:
+            _write_db_unlocked()
         gc.collect()
     except Exception:
         pass
@@ -316,7 +366,7 @@ def create_sepay_invoice(uid: int, amount: int):
     qr_url = build_sepay_qr_link(BANK_ID, ACCOUNT_NO, int(amount), memo, ACCOUNT_NAME)
     with buy_lock:
         db["pending_orders"][order_code] = {"uid": int(uid), "amount": int(amount), "memo": memo}
-        save_data()
+        _write_db_unlocked()
     return {
         "order_code": order_code,
         "memo": memo,
@@ -345,29 +395,33 @@ def verify_sepay_auth(req) -> bool:
     return bool(token) and hmac.compare_digest(token, SEPAY_API_KEY)
 
 
+def _post_tg_message(chat_id, text: str):
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=10
+        )
+    except Exception:
+        pass
+
+
 def notify_admins_deposit(tid: int, amt: int, b_after: int, source_label: str):
     now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     admin_msg = (
         f"🔔 <b>THÔNG BÁO NẠP TIỀN MỚI ({source_label.upper()})</b> 🎄\n"
         f"<blockquote>"
-        f"👤 <b>User ID:</b> <code>{tid}</code>\n"
-        f"💵 <b>Số tiền nạp:</b> <code>+{amt:,}đ</code>\n"
-        f"💎 <b>Số dư mới của user:</b> <code>{b_after:,}đ</code>\n"
-        f"📅 <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
-        f"⏰ <b>Thời gian:</b> <code>{now_str}</code>"
+        f"🎅 <b>User ID:</b> <code>{tid}</code>\n"
+        f"🎁 <b>Số tiền nạp:</b> <code>+{amt:,}đ</code>\n"
+        f"❄️ <b>Số dư mới của user:</b> <code>{b_after:,}đ</code>\n"
+        f"⭐ <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
+        f"🕯️ <b>Thời gian:</b> <code>{now_str}</code>"
         f"</blockquote>"
     )
     recipients = set(admin_list)
     recipients.add(ADMIN_ID)
     for adm_id in recipients:
-        try:
-            httpx.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json={"chat_id": int(adm_id), "text": admin_msg, "parse_mode": "HTML"},
-                timeout=10
-            )
-        except Exception:
-            pass
+        _post_tg_message(int(adm_id), admin_msg)
 
 
 def credit_user_balance(tid: int, amt: int, source_label: str = "SePay"):
@@ -383,36 +437,21 @@ def credit_user_balance(tid: int, amt: int, source_label: str = "SePay"):
         db["total_rev"] += amt
         db["today_rev"] += amt
         t_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-        u['deposit_history'].append(f"• <b>[{t_str}]</b> Nạp {source_label} <code>+{amt:,}đ</code> (Số dư: <code>{b_after:,}đ</code>)")
-        save_data()
+        u['deposit_history'].append(f"• <b>[{t_str}]</b> 🎁 Nạp {source_label} <code>+{amt:,}đ</code> (Số dư: <code>{b_after:,}đ</code>)")
+        _write_db_unlocked()
 
-    try:
-        httpx.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": tid,
-                "text": f"🎄 <b>NẠP THÀNH CÔNG +{amt:,}đ!</b> ❄️\nSố dư mới: <code>{b_after:,}đ</code>",
-                "parse_mode": "HTML"
-            },
-            timeout=10
-        )
-        realtime_log = (
-            f"🎁 <b>[REALTIME] NẠP TIỀN THÀNH CÔNG ({source_label.upper()})</b> 🎄\n"
-            f"🎅 <b>Khách hàng:</b> ID <code>{tid}</code>\n"
-            f"💵 <b>Số tiền nạp:</b> <code>+{amt:,}đ</code>\n"
-            f"💎 <b>Số dư ví hiện tại:</b> <code>{b_after:,}đ</code>\n"
-            f"📅 <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
-            f"⏰ <b>Thời gian:</b> <code>{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</code>"
-        )
-        httpx.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={"chat_id": LOG_GROUP_ID, "text": realtime_log, "parse_mode": "HTML"},
-            timeout=10
-        )
-    except Exception:
-        pass
-
+    _post_tg_message(tid, f"🎄 <b>NẠP THÀNH CÔNG +{amt:,}đ!</b> 🎁\n❄️ Số dư mới: <code>{b_after:,}đ</code>")
+    realtime_log = (
+        f"🎁 <b>[REALTIME] NẠP TIỀN THÀNH CÔNG ({source_label.upper()})</b> 🎄\n"
+        f"🎅 <b>Khách hàng:</b> ID <code>{tid}</code>\n"
+        f"💵 <b>Số tiền nạp:</b> <code>+{amt:,}đ</code>\n"
+        f"❄️ <b>Số dư ví hiện tại:</b> <code>{b_after:,}đ</code>\n"
+        f"⭐ <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
+        f"🕯️ <b>Thời gian:</b> <code>{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</code>"
+    )
+    _post_tg_message(LOG_GROUP_ID, realtime_log)
     notify_admins_deposit(tid, amt, b_after, source_label)
+    gc.collect()
     return b_after
 
 
@@ -479,32 +518,34 @@ def get_main_menu_markup(uid):
     text = (
         f"🎄 <b>NOEL STORE TỰ ĐỘNG 24/7</b> ❄️\n\n"
         f"<blockquote>"
-        f"🎅 <b>Admin:</b> <a href='{ADMIN_CONTACT}'>@lebindz</a>\n"
-        f"🔔 <b>Kênh:</b> <a href='{CHANNEL_URL}'>Tham Gia Kênh Mizze Store</a>\n"
+        f"🎅 <b>Admin:</b> <a href='{ADMIN_CONTACT}'>@lebindz</a> 🦌\n"
+        f"🔔 <b>Kênh:</b> <a href='{CHANNEL_URL}'>Tham Gia Kênh Mizze Store</a> 🕯️\n"
         f"❄️ ─────────────────── ❄️\n"
         f"🎁 <b>Tổng Nạp:</b> <code>{u['total_deposit']:,}đ</code>\n"
-        f"💰 <b>Số Dư:</b> <code>{u['balance']:,}đ</code>"
+        f"🍪 <b>Số Dư:</b> <code>{u['balance']:,}đ</code>"
         f"{mode_tag}"
         f"</blockquote>"
     )
     kb = [
         [InlineKeyboardButton("🎅 Tài khoản", callback_data='menu_account'), InlineKeyboardButton("🎄 Cửa hàng", callback_data='menu_shop')],
         [InlineKeyboardButton("🎁 Nạp tiền", callback_data='menu_deposit'), InlineKeyboardButton("❄️ Lịch sử", callback_data='menu_history_hub')],
-        [InlineKeyboardButton("🔑 Kho Key Cũ", callback_data='my_keys'), InlineKeyboardButton("📥 Tải File Hack", url=CLIENT_GROUP_LINK)],
+        [InlineKeyboardButton("🔑 Kho Key Cũ", callback_data='my_keys'), InlineKeyboardButton("🦌 Tải File Hack", url=CLIENT_GROUP_LINK)],
         [InlineKeyboardButton("🔔 Hỗ trợ / Liên hệ", url=SUPPORT_CONTACT)]
     ]
     if is_seller(uid) and not is_admin(uid):
-        kb.insert(3, [InlineKeyboardButton("📈 DOANH THU SELLER", callback_data='seller_stats')])
+        kb.insert(3, [InlineKeyboardButton("⭐ DOANH THU SELLER", callback_data='seller_stats')])
     if is_admin(uid):
         kb.append([InlineKeyboardButton("⚙️ QUẢN TRỊ ADMIN", callback_data='admin_panel')])
     return text, InlineKeyboardMarkup(kb)
 
 
 async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, is_start=False):
+    if not update or not update.effective_user:
+        return
     uid = update.effective_user.id
     save_data()
     if not db["bot_active"] and not is_admin(uid):
-        msg = "🎄 <b>HỆ THỐNG ĐANG BẢO TRÌ GIÁNG SINH</b> ❄️\n<blockquote>Vui lòng quay lại sau!</blockquote>"
+        msg = "🎄 <b>HỆ THỐNG ĐANG BẢO TRÌ GIÁNG SINH</b> ❄️\n<blockquote>🦌 Vui lòng quay lại sau!</blockquote>"
         if update.message:
             await update.message.reply_text(msg, parse_mode="HTML")
         elif update.callback_query:
@@ -513,7 +554,7 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, is_
 
     text, kb = get_main_menu_markup(uid)
     if is_start and update.message:
-        l_msg = await update.message.reply_text("❄️ <i>Đang tải Noel Store...</i>", parse_mode="HTML")
+        l_msg = await update.message.reply_text("❄️ <i>Đang tải Noel Store...</i> 🎄", parse_mode="HTML")
         await asyncio.sleep(0.1)
         try:
             await l_msg.delete()
@@ -527,6 +568,8 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, is_
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update or not update.effective_user:
+        return
     db["users"][str(update.effective_user.id)] = True
     get_u(update.effective_user.id)
     save_data()
@@ -534,7 +577,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def show_shop_menu(query_or_update):
-    uid = query_or_update.from_user.id if hasattr(query_or_update, 'from_user') else query_or_update.effective_user.id
+    uid = query_or_update.from_user.id if hasattr(query_or_update, 'from_user') and query_or_update.from_user else query_or_update.effective_user.id
     u = get_u(uid)
     n_proxy = get_pkg_name("category_proxy", "Proxy")
     n_tipa = get_pkg_name("category_tipa", "Tipa")
@@ -545,10 +588,10 @@ async def show_shop_menu(query_or_update):
         [InlineKeyboardButton(f"❄️ {n_troll}", callback_data='shop_cat_troll')],
     ]
     for cat_code, cat_label in get_standalone_custom_cats():
-        rows.append([InlineKeyboardButton(f"✨ {cat_label}", callback_data=f'shop_customcat_{cat_code}')])
+        rows.append([InlineKeyboardButton(f"⭐ {cat_label}", callback_data=f'shop_customcat_{cat_code}')])
 
     rows.append([InlineKeyboardButton("🎁 Nạp Tiền", callback_data='menu_deposit'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
-    text = f"🎄 <b>CỬA HÀNG GIÁNG SINH VIP</b> ❄️\n<blockquote>💎 Số dư ví: <code>{u['balance']:,}đ</code>\nChọn danh mục quà tặng bên dưới:</blockquote>"
+    text = f"🎄 <b>CỬA HÀNG GIÁNG SINH VIP</b> ❄️\n<blockquote>🎁 Số dư ví: <code>{u['balance']:,}đ</code>\n🦌 Chọn danh mục quà tặng bên dưới:</blockquote>"
     kb = InlineKeyboardMarkup(rows)
     if hasattr(query_or_update, 'callback_query') and query_or_update.callback_query:
         await safe_send_or_edit(query_or_update.callback_query, text, kb)
@@ -575,7 +618,7 @@ async def show_proxy_shop(query, uid):
         ],
         [
             InlineKeyboardButton(f"🎅 30D: {p.get('30d', 150000):,}đ [{len(s.get('30d', []))}]", callback_data='buy_proxy_30d'),
-            InlineKeyboardButton(f"✨ 90D: {p.get('90d', 350000):,}đ [{len(s.get('90d', []))}]", callback_data='buy_proxy_90d')
+            InlineKeyboardButton(f"⭐ 90D: {p.get('90d', 350000):,}đ [{len(s.get('90d', []))}]", callback_data='buy_proxy_90d')
         ]
     ]
     extra_btns = []
@@ -590,7 +633,7 @@ async def show_proxy_shop(query, uid):
         rows.append(extra_btns)
 
     rows.append([InlineKeyboardButton("◀️ Danh Mục", callback_data='menu_shop'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
-    text = f"🎄 <b>CỬA HÀNG {n_cat.upper()}</b> ❄️\n<blockquote>💎 Số dư ví: <code>{u['balance']:,}đ</code>\nChọn gói thời gian cần mua:</blockquote>"
+    text = f"🎄 <b>CỬA HÀNG {n_cat.upper()}</b> ❄️\n<blockquote>🎁 Số dư ví: <code>{u['balance']:,}đ</code>\n🦌 Chọn gói thời gian cần mua:</blockquote>"
     await safe_send_or_edit(query, text, InlineKeyboardMarkup(rows))
 
 
@@ -618,7 +661,7 @@ async def show_tipa_shop(query, uid):
         rows.append(extra_btns)
 
     rows.append([InlineKeyboardButton("◀️ Danh Mục", callback_data='menu_shop'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
-    text = f"🎁 <b>CỬA HÀNG {n_cat.upper()}</b> ❄️\n<blockquote>💎 Số dư ví: <code>{u['balance']:,}đ</code>\nChọn gói thời gian cần mua:</blockquote>"
+    text = f"🎁 <b>CỬA HÀNG {n_cat.upper()}</b> ❄️\n<blockquote>🎁 Số dư ví: <code>{u['balance']:,}đ</code>\n🦌 Chọn gói thời gian cần mua:</blockquote>"
     await safe_send_or_edit(query, text, InlineKeyboardMarkup(rows))
 
 
@@ -632,8 +675,8 @@ async def show_troll_shop(query, uid):
     n_ios = get_pkg_name("troll_ios", "iOS")
     rows = [
         [
-            InlineKeyboardButton(f"🤖 {n_adr}: {p.get('adr', 50000):,}đ [{len(s.get('adr', []))}]", callback_data='buy_troll_adr'),
-            InlineKeyboardButton(f"🍎 {n_ios}: {p.get('ios', 70000):,}đ [{len(s.get('ios', []))}]", callback_data='buy_troll_ios')
+            InlineKeyboardButton(f"🎄 {n_adr}: {p.get('adr', 50000):,}đ [{len(s.get('adr', []))}]", callback_data='buy_troll_adr'),
+            InlineKeyboardButton(f"🎁 {n_ios}: {p.get('ios', 70000):,}đ [{len(s.get('ios', []))}]", callback_data='buy_troll_ios')
         ]
     ]
     extra_btns = []
@@ -648,7 +691,7 @@ async def show_troll_shop(query, uid):
         rows.append(extra_btns)
 
     rows.append([InlineKeyboardButton("◀️ Danh Mục", callback_data='menu_shop'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
-    text = f"❄️ <b>{n_cat.upper()}</b> 🎄\n<blockquote>💎 Số dư ví: <code>{u['balance']:,}đ</code>\nChọn nền tảng cần mua:</blockquote>"
+    text = f"❄️ <b>{n_cat.upper()}</b> 🎄\n<blockquote>🎁 Số dư ví: <code>{u['balance']:,}đ</code>\n🦌 Chọn nền tảng cần mua:</blockquote>"
     await safe_send_or_edit(query, text, InlineKeyboardMarkup(rows))
 
 
@@ -669,7 +712,7 @@ async def show_custom_cat_shop(query, uid, cat_code):
     if cur_row:
         rows.append(cur_row)
     rows.append([InlineKeyboardButton("◀️ Danh Mục", callback_data='menu_shop'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
-    text = f"✨ <b>{cat_title.upper()}</b> ❄️\n<blockquote>💎 Số dư ví: <code>{u['balance']:,}đ</code>\nChọn gói cần mua:</blockquote>"
+    text = f"⭐ <b>{cat_title.upper()}</b> ❄️\n<blockquote>🎁 Số dư ví: <code>{u['balance']:,}đ</code>\n🦌 Chọn gói cần mua:</blockquote>"
     await safe_send_or_edit(query, text, InlineKeyboardMarkup(rows))
 
 
@@ -684,25 +727,25 @@ async def show_pkg_qty_menu(query, uid, category, pkg):
         back_cb = {'proxy': 'shop_cat_proxy', 'tipa': 'shop_cat_tipa'}.get(category, 'shop_cat_troll')
 
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Mua 1 Key", callback_data=f"buyq|{category}|{pkg}|1"), InlineKeyboardButton("Mua 5 Key", callback_data=f"buyq|{category}|{pkg}|5")],
+        [InlineKeyboardButton("🎁 Mua 1 Key", callback_data=f"buyq|{category}|{pkg}|1"), InlineKeyboardButton("🎄 Mua 5 Key", callback_data=f"buyq|{category}|{pkg}|5")],
         [InlineKeyboardButton("✏️ Nhập Số Lượng", callback_data=f"buyqcustom|{category}|{pkg}")],
         [InlineKeyboardButton("◀️ Quay Lại", callback_data=back_cb)]
     ])
-    await safe_send_or_edit(query, f"🎁 <b>{label}</b>\n<blockquote>Giá: <code>{price:,}đ</code> | Kho sẵn: <code>{len(kho)}</code></blockquote>", kb)
+    await safe_send_or_edit(query, f"🎁 <b>{label}</b> ❄️\n<blockquote>💵 Giá: <code>{price:,}đ</code> | 📦 Kho sẵn: <code>{len(kho)}</code></blockquote>", kb)
 
 
 async def render_deposit(query):
     uid = query.from_user.id
     u = get_u(uid)
     kb_dep = InlineKeyboardMarkup([
-        [InlineKeyboardButton("10.000đ", callback_data='pre_qr_10000'), InlineKeyboardButton("20.000đ", callback_data='pre_qr_20000')],
-        [InlineKeyboardButton("45.000đ", callback_data='pre_qr_45000'), InlineKeyboardButton("70.000đ", callback_data='pre_qr_70000')],
-        [InlineKeyboardButton("100.000đ", callback_data='pre_qr_100000'), InlineKeyboardButton("150.000đ", callback_data='pre_qr_150000')],
-        [InlineKeyboardButton("300.000đ", callback_data='pre_qr_300000')],
+        [InlineKeyboardButton("🎁 10.000đ", callback_data='pre_qr_10000'), InlineKeyboardButton("🎁 20.000đ", callback_data='pre_qr_20000')],
+        [InlineKeyboardButton("🎄 45.000đ", callback_data='pre_qr_45000'), InlineKeyboardButton("🎄 70.000đ", callback_data='pre_qr_70000')],
+        [InlineKeyboardButton("⭐ 100.000đ", callback_data='pre_qr_100000'), InlineKeyboardButton("⭐ 150.000đ", callback_data='pre_qr_150000')],
+        [InlineKeyboardButton("❄️ 300.000đ", callback_data='pre_qr_300000')],
         [InlineKeyboardButton("✏️ Nhập Số Tiền Tự Chọn", callback_data='pre_qr_custom')],
         [InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')]
     ])
-    text = f"🎁 <b>NẠP TIỀN SEPAY</b> ❄️\n<blockquote>Số dư hiện tại: <code>{u['balance']:,}đ</code>\nChọn nhanh mệnh giá nạp bên dưới:</blockquote>"
+    text = f"🎁 <b>NẠP TIỀN SEPAY</b> 🎄\n<blockquote>❄️ Số dư hiện tại: <code>{u['balance']:,}đ</code>\n🦌 Chọn nhanh mệnh giá nạp bên dưới:</blockquote>"
     await safe_send_or_edit(query, text, kb_dep)
 
 
@@ -712,14 +755,14 @@ async def send_sepay_invoice_message(context, uid: int, amount: int, query=None)
     text = (
         f"🎁 <b>HÓA ĐƠN NẠP {inv['amount']:,}Đ (SEPAY)</b> 🎄\n"
         f"<blockquote>"
-        f"🧾 <b>Mã đơn:</b> <code>{inv['order_code']}</code>\n"
-        f"🏦 <b>Ngân hàng:</b> <code>{inv['bank_id']}</code>\n"
+        f"🔔 <b>Mã đơn:</b> <code>{inv['order_code']}</code>\n"
+        f"❄️ <b>Ngân hàng:</b> <code>{inv['bank_id']}</code>\n"
         f"💳 <b>STK nhận:</b> <code>{inv['account_no']}</code>\n"
-        f"👤 <b>Chủ tài khoản:</b> <code>{inv['account_name']}</code>\n"
+        f"🎅 <b>Chủ tài khoản:</b> <code>{inv['account_name']}</code>\n"
         f"💵 <b>Số tiền:</b> <code>{inv['amount']:,}đ</code>\n"
         f"📝 <b>Nội dung CK:</b> <code>{inv['memo']}</code>\n"
         f"🔗 <b>Link QR (sẵn tiền & nội dung):</b> <a href='{qr_url}'>Bấm để mở mã QR</a>\n"
-        f"❄️ <i>Quét QR hoặc chuyển đúng nội dung để SePay tự cộng tiền!</i>"
+        f"🦌 <i>Quét QR hoặc chuyển đúng nội dung để SePay tự cộng tiền!</i>"
         f"</blockquote>"
     )
     kb = InlineKeyboardMarkup([
@@ -736,7 +779,7 @@ async def send_sepay_invoice_message(context, uid: int, amount: int, query=None)
 
 
 async def render_admin_panel(query_or_update):
-    uid = query_or_update.from_user.id if hasattr(query_or_update, 'from_user') else query_or_update.effective_user.id
+    uid = query_or_update.from_user.id if hasattr(query_or_update, 'from_user') and query_or_update.from_user else query_or_update.effective_user.id
     if not is_admin(uid):
         return
     check_daily_reset()
@@ -744,21 +787,22 @@ async def render_admin_panel(query_or_update):
     text = (
         f"🎄 <b>QUẢN TRỊ HỆ THỐNG ADMIN</b> ❄️\n\n"
         f"<blockquote>"
-        f"📅 <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
-        f"📊 <b>Tổng doanh thu:</b> <code>{db['total_rev']:,}đ</code>\n"
-        f"👥 <b>Tổng thành viên:</b> <code>{len(db['users'])}</code>\n"
-        f"🟢 <b>Trạng thái bot:</b> <code>{'HOẠT ĐỘNG' if db['bot_active'] else 'BẢO TRÌ'}</code>\n"
-        f"⚡ <b>Chế độ xem:</b> <code>{mode}</code>"
+        f"🎁 <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
+        f"⭐ <b>Tổng doanh thu:</b> <code>{db['total_rev']:,}đ</code>\n"
+        f"🎅 <b>Tổng thành viên:</b> <code>{len(db['users'])}</code>\n"
+        f"🔔 <b>Trạng thái bot:</b> <code>{'HOẠT ĐỘNG' if db['bot_active'] else 'BẢO TRÌ'}</code>\n"
+        f"🦌 <b>Chế độ xem:</b> <code>{mode}</code>"
         f"</blockquote>"
     )
     kb = [
-        [InlineKeyboardButton("📅 Check DT Hôm Nay", callback_data='ad_check_today_rev'), InlineKeyboardButton("🗑️ Xóa DT Hôm Nay", callback_data='ad_reset_today_rev_ask')],
+        [InlineKeyboardButton("🎁 Check DT Hôm Nay", callback_data='ad_check_today_rev'), InlineKeyboardButton("🗑️ Xóa DT Hôm Nay", callback_data='ad_reset_today_rev_ask')],
         [InlineKeyboardButton("➕ Thêm Gói Key", callback_data='ad_addpkg_menu'), InlineKeyboardButton("📦 Thêm Kho Key", callback_data='ad_checkkey')],
         [InlineKeyboardButton("💰 Sửa Bảng Giá", callback_data='ad_price_menu'), InlineKeyboardButton("✏️ Sửa Tên Gói", callback_data='ad_rename_menu')],
-        [InlineKeyboardButton("💳 Cộng / Trừ Tiền", callback_data='ad_bal'), InlineKeyboardButton("👥 Quản Lý Seller", callback_data='ad_manageseller')],
-        [InlineKeyboardButton("📢 Gửi Thông Báo", callback_data='ad_broadcast'), InlineKeyboardButton("🔄 Chuyển Chế Độ Xem", callback_data='ad_switch_view')],
+        [InlineKeyboardButton("💳 Cộng / Trừ Tiền", callback_data='ad_bal'), InlineKeyboardButton("🎅 Quản Lý Seller", callback_data='ad_manageseller')],
+        [InlineKeyboardButton("🔔 Gửi Thông Báo", callback_data='ad_broadcast'), InlineKeyboardButton("❄️ Chuyển Chế Độ Xem", callback_data='ad_switch_view')],
         [InlineKeyboardButton("🛡️ Sao Lưu (Backup)", callback_data='ad_get_backup'), InlineKeyboardButton("📥 Khôi Phục (Restore)", callback_data='ad_restore_prompt')],
-        [InlineKeyboardButton(f"🔄 Bot: {'Bật' if db['bot_active'] else 'Tắt'}", callback_data='toggle_bot_status'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')]
+        [InlineKeyboardButton("🧹 Dọn RAM Ngay", callback_data='ad_clean_ram'), InlineKeyboardButton(f"🔄 Bot: {'Bật' if db['bot_active'] else 'Tắt'}", callback_data='toggle_bot_status')],
+        [InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')]
     ]
     await safe_send_or_edit(query_or_update, text, InlineKeyboardMarkup(kb))
 
@@ -806,6 +850,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await render_deposit(query)
     elif data == 'admin_panel' and is_admin(uid):
         await render_admin_panel(query)
+    elif data == 'ad_clean_ram' and is_admin(uid):
+        cleanup_ram_memory(force_save=True)
+        await query.answer("🧹 Đã dọn bộ nhớ RAM thành công!", show_alert=True)
+        await render_admin_panel(query)
     elif data == 'ad_check_today_rev' and is_admin(uid):
         await safe_send_or_edit(
             query,
@@ -819,9 +867,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         check_daily_reset()
         await safe_send_or_edit(
             query,
-            f"⚠️ <b>XÁC NHẬN XÓA DOANH THU HÔM NAY</b>\n"
-            f"<blockquote>Doanh thu hôm nay hiện tại: <code>{int(db.get('today_rev', 0)):,}đ</code>\n"
-            f"Thao tác này sẽ đưa doanh thu hôm nay (và doanh thu ngày của Seller) về <code>0đ</code>.</blockquote>",
+            f"⚠️ <b>XÁC NHẬN XÓA DOANH THU HÔM NAY</b> 🎄\n"
+            f"<blockquote>🎁 Doanh thu hôm nay hiện tại: <code>{int(db.get('today_rev', 0)):,}đ</code>\n"
+            f"❄️ Thao tác này sẽ đưa doanh thu hôm nay (và doanh thu ngày của Seller) về <code>0đ</code>.</blockquote>",
             InlineKeyboardMarkup([
                 [InlineKeyboardButton("✅ Xác Nhận Xóa", callback_data='ad_reset_today_rev_confirm'), InlineKeyboardButton("❌ Hủy", callback_data='ad_check_today_rev')]
             ])
@@ -830,19 +878,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reset_today_revenue()
         await safe_send_or_edit(
             query,
-            "✅ <b>Đã xóa doanh thu hôm nay về <code>0đ</code>!</b>",
+            "✅ <b>Đã xóa doanh thu hôm nay về <code>0đ</code>!</b> 🎄",
             InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại Admin", callback_data='admin_panel')]])
         )
     elif data == 'menu_account':
         text = (
             f"🎅 <b>TÀI KHOẢN CÁ NHÂN</b> ❄️\n"
-            f"<blockquote>🆔 ID: <code>{uid}</code>\n"
-            f"💳 Số dư: <code>{u['balance']:,}đ</code>\n"
-            f"⏱️ Tổng nạp: <code>{u['total_deposit']:,}đ</code>\n"
-            f"📦 Tổng key đã mua: <code>{len(u['my_keys'])} key</code></blockquote>"
+            f"<blockquote>🦌 ID: <code>{uid}</code>\n"
+            f"🎁 Số dư: <code>{u['balance']:,}đ</code>\n"
+            f"⭐ Tổng nạp: <code>{u['total_deposit']:,}đ</code>\n"
+            f"🔑 Tổng key đã mua: <code>{len(u['my_keys'])} key</code></blockquote>"
         )
         kb_acc = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔑 Kho Key Của Bạn", callback_data='my_keys'), InlineKeyboardButton("📊 Lịch Sử", callback_data='menu_history_hub')],
+            [InlineKeyboardButton("🔑 Kho Key Của Bạn", callback_data='my_keys'), InlineKeyboardButton("❄️ Lịch Sử", callback_data='menu_history_hub')],
             [InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')]
         ])
         await safe_send_or_edit(query, text, kb_acc)
@@ -851,11 +899,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if u['my_keys']:
             for idx, item in enumerate(reversed(u['my_keys'][-15:]), 1):
                 kb_keys.append([InlineKeyboardButton(f"🔑 Lấy Key Cũ [{idx}] {str(item)[:22]}...", callback_data=f"getkey_{idx}")])
-            keys_block = f"<i>Bạn đã sở hữu tổng cộng <b>{len(u['my_keys'])}</b> key. Bấm vào nút bên dưới để trích xuất:</i>"
+            keys_block = f"<i>🎁 Bạn đã sở hữu tổng cộng <b>{len(u['my_keys'])}</b> key. Bấm vào nút bên dưới để trích xuất:</i>"
         else:
-            keys_block = "<i>Bạn chưa có lịch sử mua key nào.</i>"
+            keys_block = "<i>❄️ Bạn chưa có lịch sử mua key nào.</i>"
         kb_keys.append([InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')])
-        await safe_send_or_edit(query, f"🔑 <b>KHO KEY CỦA BẠN</b>\n<blockquote>{keys_block}</blockquote>", InlineKeyboardMarkup(kb_keys))
+        await safe_send_or_edit(query, f"🔑 <b>KHO KEY CỦA BẠN</b> 🎄\n<blockquote>{keys_block}</blockquote>", InlineKeyboardMarkup(kb_keys))
     elif data.startswith('getkey_'):
         try:
             idx = int(data.split('_')[1]) - 1
@@ -863,7 +911,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if 0 <= idx < len(rev_keys):
                 await context.bot.send_message(
                     chat_id=uid,
-                    text=f"🔑 <b>TRÍCH XUẤT KEY CŨ:</b>\n<blockquote><code>{rev_keys[idx]}</code></blockquote>\n<i>(Chạm vào đoạn mã trên để sao chép)</i>",
+                    text=f"🔑 <b>TRÍCH XUẤT KEY CŨ:</b> 🎁\n<blockquote><code>{rev_keys[idx]}</code></blockquote>\n<i>❄️ (Chạm vào đoạn mã trên để sao chép)</i>",
                     parse_mode="HTML"
                 )
         except Exception:
@@ -871,24 +919,24 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'menu_history_hub':
         await safe_send_or_edit(
             query,
-            f"❄️ <b>LỊCH SỬ GIAO DỊCH</b> 🎄\n<blockquote>Số dư hiện tại: <code>{u['balance']:,}đ</code></blockquote>",
+            f"❄️ <b>LỊCH SỬ GIAO DỊCH</b> 🎄\n<blockquote>🎁 Số dư hiện tại: <code>{u['balance']:,}đ</code></blockquote>",
             InlineKeyboardMarkup([
-                [InlineKeyboardButton("🛍️ Lịch Sử Mua Key", callback_data='hist_buy'), InlineKeyboardButton("💳 Lịch Sử Nạp Tiền", callback_data='hist_deposit')],
+                [InlineKeyboardButton("🎁 Lịch Sử Mua Key", callback_data='hist_buy'), InlineKeyboardButton("💳 Lịch Sử Nạp Tiền", callback_data='hist_deposit')],
                 [InlineKeyboardButton("◀️ Quay Lại", callback_data='back_menu')]
             ])
         )
     elif data == 'hist_buy':
-        b_list = "\n".join(reversed(u['buy_history'][-10:])) if u['buy_history'] else "<i>Trống.</i>"
-        await safe_send_or_edit(query, f"🛍️ <b>LỊCH SỬ MUA KEY</b>\n<blockquote>{b_list}</blockquote>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_history_hub')]]))
+        b_list = "\n".join(reversed(u['buy_history'][-10:])) if u['buy_history'] else "<i>❄️ Trống.</i>"
+        await safe_send_or_edit(query, f"🎁 <b>LỊCH SỬ MUA KEY</b> 🎄\n<blockquote>{b_list}</blockquote>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_history_hub')]]))
     elif data == 'hist_deposit':
-        h_list = "\n".join(reversed(u['deposit_history'][-10:])) if u['deposit_history'] else "<i>Trống.</i>"
-        await safe_send_or_edit(query, f"💳 <b>LỊCH SỬ NẠP TIỀN</b>\n<blockquote>{h_list}</blockquote>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_history_hub')]]))
+        h_list = "\n".join(reversed(u['deposit_history'][-10:])) if u['deposit_history'] else "<i>❄️ Trống.</i>"
+        await safe_send_or_edit(query, f"💳 <b>LỊCH SỬ NẠP TIỀN</b> 🎄\n<blockquote>{h_list}</blockquote>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_history_hub')]]))
     elif data == 'seller_stats':
         check_daily_reset()
         s_info = db["sellers"].get(str(uid), {"daily_rev": 0, "target": 500000})
         await safe_send_or_edit(
             query,
-            f"🎄 <b>DOANH THU SELLER HÔM NAY</b>\n<blockquote>• Doanh thu hôm nay: <code>{s_info.get('daily_rev', 0):,}đ</code>\n• Chỉ tiêu: <code>{s_info.get('target', 500000):,}đ</code></blockquote>",
+            f"🎄 <b>DOANH THU SELLER HÔM NAY</b> ⭐\n<blockquote>🎁 Doanh thu hôm nay: <code>{s_info.get('daily_rev', 0):,}đ</code>\n❄️ Chỉ tiêu: <code>{s_info.get('target', 500000):,}đ</code></blockquote>",
             InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='back_menu')]])
         )
     elif data.startswith('buy_custom_'):
@@ -901,12 +949,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith('buyqcustom|'):
         _, category, pkg = data.split('|', 2)
         admin_state[uid] = f"buy_custom|{category}|{pkg}"
-        await safe_send_or_edit(query, "💬 <b>Nhập số lượng cần mua:</b>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_shop')]]))
+        await safe_send_or_edit(query, "💬 <b>Nhập số lượng cần mua:</b> 🎁", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_shop')]]))
     elif data.startswith('buyqcustom_'):
         parts = data.split('_')
         category, pkg = parts[1], "_".join(parts[2:])
         admin_state[uid] = f"buy_custom|{category}|{pkg}"
-        await safe_send_or_edit(query, "💬 <b>Nhập số lượng cần mua:</b>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_shop')]]))
+        await safe_send_or_edit(query, "💬 <b>Nhập số lượng cần mua:</b> 🎁", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_shop')]]))
     elif data.startswith('buyq|'):
         _, category, pkg, qty_str = data.split('|', 3)
         await process_purchase(query, context, uid, category, pkg, int(qty_str))
@@ -920,7 +968,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sub = data.replace('pre_qr_', '')
         if sub == 'custom':
             admin_state[uid] = 'waiting_deposit'
-            await safe_send_or_edit(query, "💬 <b>Vui lòng nhập số tiền bạn muốn nạp (ví dụ: 50000):</b>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_deposit')]]))
+            await safe_send_or_edit(query, "💬 <b>Vui lòng nhập số tiền bạn muốn nạp (ví dụ: 50000):</b> 🎁", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Quay Lại", callback_data='menu_deposit')]]))
             return
         await send_sepay_invoice_message(context, uid, int(sub), query=query)
     elif data == 'ad_switch_view' and is_admin(uid):
@@ -928,7 +976,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await render_admin_panel(query)
     elif data == 'ad_broadcast' and is_admin(uid):
         admin_state[uid] = 'broadcast_msg'
-        await safe_send_or_edit(query, "📢 Nhập nội dung thông báo:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Hủy", callback_data='admin_panel')]]))
+        await safe_send_or_edit(query, "🔔 Nhập nội dung thông báo:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Hủy", callback_data='admin_panel')]]))
     elif data == 'toggle_bot_status' and is_admin(uid):
         db["bot_active"] = not db["bot_active"]
         save_data()
@@ -943,7 +991,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         await safe_send_or_edit(
             query,
-            "➕ <b>THÊM GÓI KEY MỚI</b>\n<blockquote>Chọn nơi thêm gói mới:</blockquote>",
+            "➕ <b>THÊM GÓI KEY MỚI</b> 🎄\n<blockquote>Chọn nơi thêm gói mới:</blockquote>",
             InlineKeyboardMarkup(rows)
         )
     elif data.startswith('newpkg_in_') and is_admin(uid):
@@ -1106,14 +1154,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_send_or_edit(query, "💬 Nhập cú pháp cộng/trừ tiền:\n<code>[ID_Khách] [+Số_tiền]</code> hoặc <code>[ID_Khách] [-Số_tiền]</code>")
     elif data == 'ad_manageseller' and is_admin(uid):
         check_daily_reset()
-        s_text = "👥 <b>QUẢN LÝ SELLER</b>\n<blockquote>"
+        s_text = "🎅 <b>QUẢN LÝ SELLER</b> 🎄\n<blockquote>"
         kb_seller = [[InlineKeyboardButton("➕ Thêm Seller", callback_data='add_seller_prompt')]]
         for s_id, s_info in db["sellers"].items():
             d_rev = s_info.get('daily_rev', 0) if isinstance(s_info, dict) else 0
-            s_text += f"• ID: <code>{s_id}</code> — Hôm nay: <b>{d_rev:,}đ</b>\n"
+            s_text += f"🎁 ID: <code>{s_id}</code> — Hôm nay: <b>{d_rev:,}đ</b>\n"
             kb_seller.append([InlineKeyboardButton(f"❌ Xóa Seller {s_id}", callback_data=f"delsel_{s_id}")])
         if not db["sellers"]:
-            s_text += "<i>Trống.</i>"
+            s_text += "<i>❄️ Trống.</i>"
         s_text += "</blockquote>"
         kb_seller.append([InlineKeyboardButton("◀️ Quay Lại", callback_data='admin_panel')])
         await safe_send_or_edit(query, s_text, InlineKeyboardMarkup(kb_seller))
@@ -1209,8 +1257,8 @@ async def process_purchase(query, context, uid, category, pkg, qty):
         for k in keys_bought:
             u['my_keys'].append(f"[{label}] {k}")
         t_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-        u['buy_history'].append(f"• <b>[{t_str}]</b> Mua <code>{qty}x {label}</code> (-{total:,}đ)")
-        save_data()
+        u['buy_history'].append(f"• <b>[{t_str}]</b> 🎁 Mua <code>{qty}x {label}</code> (-{total:,}đ)")
+        _write_db_unlocked()
 
     try:
         log_msg = (
@@ -1218,25 +1266,28 @@ async def process_purchase(query, context, uid, category, pkg, qty):
             f"🎅 <b>Khách hàng:</b> ID <code>{uid}</code>\n"
             f"📦 <b>Sản phẩm:</b> <code>{qty}x {label}</code>\n"
             f"💵 <b>Tổng tiền:</b> <code>-{total:,}đ</code>\n"
-            f"💳 <b>Số dư ví còn lại:</b> <code>{b_after:,}đ</code>\n"
-            f"📅 <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
-            f"⏰ <b>Thời gian:</b> <code>{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</code>"
+            f"❄️ <b>Số dư ví còn lại:</b> <code>{b_after:,}đ</code>\n"
+            f"⭐ <b>Doanh thu hôm nay:</b> <code>{db['today_rev']:,}đ</code>\n"
+            f"🕯️ <b>Thời gian:</b> <code>{datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</code>"
         )
         await context.bot.send_message(chat_id=LOG_GROUP_ID, text=log_msg, parse_mode="HTML")
     except Exception:
         pass
 
     kb_buy = [[InlineKeyboardButton("🔑 Kho Key Của Bạn", callback_data='my_keys'), InlineKeyboardButton("🏠 Trang Chủ", callback_data='back_menu')]]
-    keys_display = "\n".join([f"<code>{k}</code>" for k in keys_bought])
-    res_text = f"🎄 <b>MUA THÀNH CÔNG {qty}x {label}!</b> ❄️\n<blockquote><b>Key của bạn:</b>\n{keys_display}\n\nĐã trừ: <code>-{total:,}đ</code>\nSố dư: <code>{b_after:,}đ</code></blockquote>"
+    keys_display = "\n".join([f"🔑 <code>{k}</code>" for k in keys_bought])
+    res_text = f"🎄 <b>MUA THÀNH CÔNG {qty}x {label}!</b> 🎁\n<blockquote><b>Key của bạn:</b>\n{keys_display}\n\n❄️ Đã trừ: <code>-{total:,}đ</code>\n🍪 Số dư: <code>{b_after:,}đ</code></blockquote>"
     await safe_send_or_edit(query, res_text, InlineKeyboardMarkup(kb_buy))
+    gc.collect()
 
 
 async def handle_document_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update or not update.message or not update.message.from_user:
+        return
     if not is_admin(update.message.from_user.id):
         return
     doc = update.message.document
-    if doc and doc.file_name.endswith(".json"):
+    if doc and doc.file_name and doc.file_name.endswith(".json"):
         try:
             file = await context.bot.get_file(doc.file_id)
             raw_bytes = await file.download_as_bytearray()
@@ -1245,8 +1296,9 @@ async def handle_document_restore(update: Update, context: ContextTypes.DEFAULT_
                 with buy_lock:
                     global db
                     db = normalize_db_schema(new_db)
-                    save_data()
-                await update.message.reply_text("✅ <b>Khôi phục và đồng bộ database thành công!</b>", parse_mode="HTML")
+                    _write_db_unlocked()
+                gc.collect()
+                await update.message.reply_text("✅ <b>Khôi phục và đồng bộ database thành công!</b> 🎄", parse_mode="HTML")
             else:
                 await update.message.reply_text("❌ File JSON không đúng cấu trúc database của bot!", parse_mode="HTML")
         except Exception as e:
@@ -1254,6 +1306,8 @@ async def handle_document_restore(update: Update, context: ContextTypes.DEFAULT_
 
 
 async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update or not update.message or not update.message.from_user:
+        return
     uid, text = update.message.from_user.id, update.message.text or ""
     db["users"][str(uid)] = True
     if uid not in admin_state:
@@ -1283,13 +1337,17 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 category = parts[1]
                 pkg = "_".join(parts[2:])
 
+            cleaned_qty = re.sub(r'[^\d]', '', text)
+            if not cleaned_qty:
+                await update.message.reply_text("❌ Số lượng không hợp lệ!")
+                return
+
             class DummyQuery:
                 def __init__(self, msg, user):
                     self.message, self.from_user = msg, user
                 async def answer(self, *a, **kw):
                     pass
 
-            cleaned_qty = re.sub(r'[^\d]', '', text)
             await process_purchase(DummyQuery(update.message, update.message.from_user), context, uid, category, pkg, int(cleaned_qty))
         except Exception:
             await update.message.reply_text("❌ Số lượng không hợp lệ!")
@@ -1302,12 +1360,12 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cnt = 0
         for t_uid in list(db["users"].keys()):
             try:
-                await context.bot.send_message(chat_id=int(t_uid), text=f"🎄 <b>THÔNG BÁO NOEL</b> ❄️\n<blockquote>{text}</blockquote>", parse_mode="HTML")
+                await context.bot.send_message(chat_id=int(t_uid), text=f"🎄 <b>THÔNG BÁO NOEL</b> ❄️\n<blockquote>🎁 {text}</blockquote>", parse_mode="HTML")
                 cnt += 1
                 await asyncio.sleep(0.03)
             except Exception:
                 pass
-        await update.message.reply_text(f"✅ Đã gửi tới <code>{cnt}</code> user.", parse_mode="HTML")
+        await update.message.reply_text(f"✅ Đã gửi tới <code>{cnt}</code> user. 🎄", parse_mode="HTML")
         return
 
     if state.startswith('createpkg_cat_'):
@@ -1334,7 +1392,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             db.setdefault("pkg_names", {})[f"{target_cat}_{slug}"] = pkg_name
             save_data()
             await update.message.reply_text(
-                f"✅ Đã thêm gói <b>{pkg_name}</b> vào <b>{target_cat.upper()}</b> (Member: <code>{p_mem:,}đ</code> | Seller: <code>{p_sel:,}đ</code>)!",
+                f"✅ Đã thêm gói <b>{pkg_name}</b> vào <b>{target_cat.upper()}</b> (Member: <code>{p_mem:,}đ</code> | Seller: <code>{p_sel:,}đ</code>)! 🎄",
                 parse_mode="HTML"
             )
         else:
@@ -1347,7 +1405,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             }
             save_data()
             await update.message.reply_text(
-                f"✅ Đã tạo gói <b>{pkg_name}</b> (Member: <code>{p_mem:,}đ</code> | Seller: <code>{p_sel:,}đ</code>)!",
+                f"✅ Đã tạo gói <b>{pkg_name}</b> (Member: <code>{p_mem:,}đ</code> | Seller: <code>{p_sel:,}đ</code>)! 🎄",
                 parse_mode="HTML"
             )
         return
@@ -1377,7 +1435,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         save_data()
         await update.message.reply_text(
-            f"✅ Đã tạo danh mục <b>{cat_name}</b> và gói <b>{pkg_name}</b> (Member: <code>{p_mem:,}đ</code> | Seller: <code>{p_sel:,}đ</code>)!",
+            f"✅ Đã tạo danh mục <b>{cat_name}</b> và gói <b>{pkg_name}</b> (Member: <code>{p_mem:,}đ</code> | Seller: <code>{p_sel:,}đ</code>)! 🎄",
             parse_mode="HTML"
         )
         return
@@ -1394,11 +1452,11 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if cid in db.get("custom_packages", {}):
                 db["custom_packages"][cid]["name"] = new_name[:60]
                 save_data()
-                await update.message.reply_text(f"✅ Đã đổi tên thành: <b>{new_name[:60]}</b>", parse_mode="HTML")
+                await update.message.reply_text(f"✅ Đã đổi tên thành: <b>{new_name[:60]}</b> 🎄", parse_mode="HTML")
                 return
         db.setdefault("pkg_names", {})[target_key] = new_name[:80]
         save_data()
-        await update.message.reply_text(f"✅ Đã đổi tên thành: <b>{db['pkg_names'][target_key]}</b>", parse_mode="HTML")
+        await update.message.reply_text(f"✅ Đã đổi tên thành: <b>{db['pkg_names'][target_key]}</b> 🎄", parse_mode="HTML")
         return
 
     if state.startswith('setprice_custom_'):
@@ -1417,7 +1475,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         c_info["price"] = p_mem
         c_info["seller_price"] = p_sel
         save_data()
-        await update.message.reply_text(f"✅ Đã cập nhật giá <b>{c_info['name']}</b>: Member <code>{p_mem:,}đ</code> | Seller <code>{p_sel:,}đ</code>!", parse_mode="HTML")
+        await update.message.reply_text(f"✅ Đã cập nhật giá <b>{c_info['name']}</b>: Member <code>{p_mem:,}đ</code> | Seller <code>{p_sel:,}đ</code>! 🎄", parse_mode="HTML")
         return
 
     if state.startswith('setprice_'):
@@ -1434,7 +1492,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target_dict[pkg] = new_val
             save_data()
             role_label = "Member" if role == "mem" else "Seller"
-            await update.message.reply_text(f"✅ Đã cập nhật giá <b>{cat.upper()} {pkg.upper()} ({role_label})</b> thành <code>{new_val:,}đ</code>!", parse_mode="HTML")
+            await update.message.reply_text(f"✅ Đã cập nhật giá <b>{cat.upper()} {pkg.upper()} ({role_label})</b> thành <code>{new_val:,}đ</code>! 🎄", parse_mode="HTML")
         except Exception:
             await update.message.reply_text("❌ Giá lỗi!")
         return
@@ -1454,7 +1512,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     added += 1
             save_data()
             label = db["custom_packages"][pkg]["name"] if cat == "custom" and pkg in db.get("custom_packages", {}) else get_pkg_name(f"{cat}_{pkg}", f"{cat.upper()} {pkg.upper()}")
-            await update.message.reply_text(f"✅ Đã thêm <code>+{added} key</code> vào kho <b>{label}</b>!", parse_mode="HTML")
+            await update.message.reply_text(f"✅ Đã thêm <code>+{added} key</code> vào kho <b>{label}</b>! 🎁", parse_mode="HTML")
             if added > 0:
                 asyncio.create_task(broadcast_new_keys(context, label, added))
         return
@@ -1475,10 +1533,10 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             save_data()
 
             action_name = "cộng" if amt > 0 else "trừ"
-            await update.message.reply_text(f"✅ Đã {action_name} <code>{amt:,}đ</code> cho ID <code>{tid}</code>!\nSố dư mới: <code>{u['balance']:,}đ</code>", parse_mode="HTML")
+            await update.message.reply_text(f"✅ Đã {action_name} <code>{amt:,}đ</code> cho ID <code>{tid}</code>!\nSố dư mới: <code>{u['balance']:,}đ</code> 🎁", parse_mode="HTML")
             try:
                 notif_action = f"đã cộng +{amt:,}đ vào tài khoản" if amt > 0 else f"đã trừ {amt:,}đ từ tài khoản"
-                await context.bot.send_message(chat_id=tid, text=f"ℹ️ <b>THÔNG BÁO SỐ DƯ:</b> Admin {notif_action}.\nSố dư hiện tại của bạn: <code>{u['balance']:,}đ</code>", parse_mode="HTML")
+                await context.bot.send_message(chat_id=tid, text=f"🎄 <b>THÔNG BÁO SỐ DƯ:</b> Admin {notif_action}.\n🎁 Số dư hiện tại của bạn: <code>{u['balance']:,}đ</code>", parse_mode="HTML")
             except Exception:
                 pass
         except Exception:
@@ -1491,7 +1549,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parts = text.split()
             db["sellers"][str(parts[0])] = {"daily_rev": 0, "target": int(re.sub(r'[^\d]', '', parts[1])) if len(parts) > 1 else 500000}
             save_data()
-            await update.message.reply_text("✅ Thêm Seller thành công!", parse_mode="HTML")
+            await update.message.reply_text("✅ Thêm Seller thành công! 🎅", parse_mode="HTML")
         except Exception:
             await update.message.reply_text("❌ Sai cú pháp!")
         return
@@ -1502,8 +1560,8 @@ async def broadcast_new_keys(context, package_name, quantity):
         f"🎄 <b>THÔNG BÁO NOEL: KHO HÀNG VỪA VỀ!</b> ❄️\n\n"
         f"<blockquote>"
         f"🎁 <b>Gói vừa cập nhật:</b> <code>{package_name}</code>\n"
-        f"🔢 <b>Số lượng key mới về:</b> <code>+{quantity} key</code>\n"
-        f"🛒 Kho quà đã sẵn sàng, vào shop chọn ngay nhé!"
+        f"⭐ <b>Số lượng key mới về:</b> <code>+{quantity} key</code>\n"
+        f"🦌 Kho quà đã sẵn sàng, vào shop chọn ngay nhé!"
         f"</blockquote>"
     )
     for t_uid in list(db["users"].keys()):
@@ -1563,7 +1621,9 @@ def sepay_webhook():
     if tx_id:
         with buy_lock:
             db.setdefault("processed_orders", []).append(tx_id)
-            save_data()
+            if len(db["processed_orders"]) > 5000:
+                db["processed_orders"] = db["processed_orders"][-5000:]
+            _write_db_unlocked()
 
     credit_user_balance(tid, amt, source_label="SePay")
     return jsonify({"success": True}), 200
@@ -1588,16 +1648,18 @@ async def post_init(application: Application):
 
 
 def main():
+    cleanup_ram_memory(force_save=False)
     threading.Thread(target=run_flask, daemon=True).start()
+    threading.Thread(target=auto_ram_cleaner_loop, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("shop", cmd_shop))
-    app.add_handler(CommandHandler("help", lambda u, c: u.message.reply_text("🎄 Hướng dẫn sử dụng hệ thống Noel Store.")))
-    app.add_handler(CommandHandler("id", lambda u, c: u.message.reply_text(f"🆔 ID: <code>{u.effective_user.id}</code>", parse_mode="HTML")))
-    app.add_handler(CommandHandler("me", lambda u, c: u.message.reply_text(f"👤 Số dư: <code>{get_u(u.effective_user.id)['balance']:,}đ</code>", parse_mode="HTML")))
-    app.add_handler(CommandHandler("admin", lambda u, c: render_admin_panel(u.message) if is_admin(u.effective_user.id) else None))
-    app.add_handler(CommandHandler("stats", lambda u, c: (check_daily_reset(), u.message.reply_text(format_today_revenue_report(), parse_mode="HTML")) if is_admin(u.effective_user.id) else None))
-    app.add_handler(CommandHandler("users", lambda u, c: u.message.reply_text(f"👥 Users: {len(db['users'])}") if is_admin(u.effective_user.id) else None))
+    app.add_handler(CommandHandler("help", lambda u, c: u.message.reply_text("🎄 Hướng dẫn sử dụng hệ thống Noel Store. ❄️") if u and u.message else None))
+    app.add_handler(CommandHandler("id", lambda u, c: u.message.reply_text(f"🎅 ID: <code>{u.effective_user.id}</code>", parse_mode="HTML") if u and u.message and u.effective_user else None))
+    app.add_handler(CommandHandler("me", lambda u, c: u.message.reply_text(f"🎁 Số dư: <code>{get_u(u.effective_user.id)['balance']:,}đ</code>", parse_mode="HTML") if u and u.message and u.effective_user else None))
+    app.add_handler(CommandHandler("admin", lambda u, c: render_admin_panel(u.message) if u and u.message and u.effective_user and is_admin(u.effective_user.id) else None))
+    app.add_handler(CommandHandler("stats", lambda u, c: (check_daily_reset(), u.message.reply_text(format_today_revenue_report(), parse_mode="HTML")) if u and u.message and u.effective_user and is_admin(u.effective_user.id) else None))
+    app.add_handler(CommandHandler("users", lambda u, c: u.message.reply_text(f"🎅 Users: {len(db['users'])} 🎄") if u and u.message and u.effective_user and is_admin(u.effective_user.id) else None))
     app.add_handler(CommandHandler("thongbao", lambda u, c: admin_bits(u, c)))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.Document.FileExtension("json"), handle_document_restore))
@@ -1605,10 +1667,10 @@ def main():
     app.run_polling(drop_pending_updates=True)
 
 
-def admin_bits(update, context):
-    if is_admin(update.effective_user.id):
+async def admin_bits(update, context):
+    if update and update.message and update.effective_user and is_admin(update.effective_user.id):
         admin_state[update.effective_user.id] = 'broadcast_msg'
-        update.message.reply_text("📢 Nhập nội dung thông báo:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Hủy", callback_data='cancel_state')]]))
+        await update.message.reply_text("🔔 Nhập nội dung thông báo:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Hủy", callback_data='cancel_state')]]))
 
 
 if __name__ == '__main__':
